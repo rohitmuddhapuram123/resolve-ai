@@ -1,0 +1,2 @@
+# Five-minute demo
+0:00 Rohit explains customer follow-up problem. 0:30 Sarvani triggers payment mismatch. 1:00 Rohit shows actual BAND collaboration. 1:45 Sarvani closes browser; automatic reminder fires. 2:30 simulated settlement arrives; Sentinel verifies and Atlas closes. 3:00 Rohit runs comparable new case and shows Hindsight recall. 4:00 Sarvani shows measured comparison and audit. 4:30 both explain impact and limitations. Keep backup recording and local run. Clearly distinguish simulated commerce from real BAND/Hindsight integrations.

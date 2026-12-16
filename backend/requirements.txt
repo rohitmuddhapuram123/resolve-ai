@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+supabase
+pydantic-settings
+python-dotenv
+apscheduler>=3,<4
+httpx
+pytest
+pytest-asyncio
+# Verify and pin BAND, Hindsight and LLM SDKs after live smoke tests.

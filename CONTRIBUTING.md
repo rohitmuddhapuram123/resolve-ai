@@ -1,0 +1,2 @@
+# Collaboration
+Use main for stable code; feature/rohit-backend and feature/sarvani-frontend for initial work. Pull main before starting; create small commits and PRs. Each person reviews the other's PR. Merge only tested changes. Start new branches from updated main after merging. Do not force push or commit secrets. Use GitHub issues for task ownership and blockers. Shared contract changes require both to agree. Resolve conflicts together. Keep TASKS.md edits scoped to your own section.

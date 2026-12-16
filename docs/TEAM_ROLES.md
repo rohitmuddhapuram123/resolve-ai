@@ -1,0 +1,2 @@
+# Team roles
+Rohit: AI/backend lead — BAND, Hindsight, agents, FastAPI routes, business tools, policy, backend deployment. Sarvani: product/full-stack lead — database migrations/seed, React UI, scheduler, notifications, frontend deployment. Both: API agreement, tests, integration, demo, documentation and individual content. Ownership is proposed based on earlier plan, not verified skills. Escalate blockers early; use PR review and shared issues. First milestone: real BAND handshake and Hindsight smoke test alongside schema/UI setup.

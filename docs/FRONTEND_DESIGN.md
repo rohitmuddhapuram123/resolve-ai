@@ -1,0 +1,2 @@
+# Frontend design
+React/Vite/Tailwind, optional shadcn/ui and Recharts. Pages: landing (optional polish), customer portal, admin dashboard, case detail/timeline, commitment ledger, demo lab. Customer sees orders, proactive notices and progress. Admin sees real case counts, agent messages, memory references, deadlines and evidence. Demo controls trigger actual simulated events, not scripted agent output. Poll every 3–5 seconds. Handle offline and empty states. Clearly label simulation and benchmark conditions.
