@@ -1,10 +1,10 @@
-fastapi
-uvicorn
+fastapi==0.168.1
+uvicorn==0.57.0
 supabase
 pydantic-settings
 python-dotenv
 apscheduler>=3,<4
-httpx
-pytest
+httpx==0.29.0
+pytest==9.2.0
 pytest-asyncio
 # Verify and pin BAND, Hindsight and LLM SDKs after live smoke tests.
