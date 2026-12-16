@@ -1,0 +1,492 @@
+"""Run one model-free ResolveAI smoke-test identity over BAND."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+from band import Agent, AgentConfig, ConflictPolicy, SessionConfig
+from band.client.rest import (
+    AsyncRestClient,
+    ChatMessageRequest,
+    ChatMessageRequestMentionsItem,
+    MessageSentResponse,
+)
+from band.core import AgentToolsProtocol, PlatformMessage, SimpleAdapter
+from dotenv import dotenv_values
+
+ROOT_ENV = Path(__file__).resolve().parent.parent / ".env"
+REST_URL = "https://api.band.ai"
+WS_URL = "wss://app.band.ai/api/v1/socket/websocket"
+START_TIMEOUT = 25
+SEND_TIMEOUT = 8
+ACK_TIMEOUT = 30
+STOP_GRACE = 5
+STOP_TIMEOUT = 10
+MAX_CONTENT = 1024
+MAX_RUNS = 256
+KICKOFF = "resolveai-handshake v1 "
+LEADING_MENTION = re.compile(r"^@\S+\s+")
+ENVELOPE_FIELDS = {
+    "version", "message_type", "run_id", "correlation_id", "sender", "recipient", "payload",
+}
+logger = logging.getLogger(__name__)
+
+
+class Role(StrEnum):
+    ATLAS = "atlas"
+    NEXUS = "nexus"
+
+
+class MessageType(StrEnum):
+    REQUEST = "HANDSHAKE_REQUEST"
+    ACK = "HANDSHAKE_ACK"
+
+
+class ConfigError(ValueError):
+    """A safe error containing only a setting name or validation rule."""
+
+
+def uuid_string(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        identifier = UUID(value)
+    except ValueError:
+        return None
+    return str(identifier) if identifier.int and str(identifier) == value.lower() else None
+
+
+def uuid4_string(value: object) -> str | None:
+    identifier = uuid_string(value)
+    if identifier is not None and UUID(identifier).version == 4 and identifier == value:
+        return identifier
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class HandshakeConfig:
+    role: Role
+    agent_id: str
+    peer_id: str
+    room_id: str
+    operator_id: str
+    api_key: str = field(repr=False)
+
+
+def parse_config(role: Role, values: Mapping[str, str | None]) -> HandshakeConfig:
+    def required(name: str) -> str:
+        value = values.get(name)
+        if not value:
+            raise ConfigError(f"{name} is required")
+        if (len(value) > 512 or not value.isascii()
+                or any(char.isspace() or not char.isprintable() for char in value)):
+            raise ConfigError(f"{name} contains invalid characters")
+        return value
+
+    def required_id(name: str) -> str:
+        value = uuid_string(required(name))
+        if value is None:
+            raise ConfigError(f"{name} must be a nonzero UUID")
+        return value
+
+    atlas_id = required_id("BAND_ATLAS_AGENT_ID")
+    nexus_id = required_id("BAND_NEXUS_AGENT_ID")
+    room_id = required_id("BAND_HANDSHAKE_ROOM_ID")
+    operator_id = required_id("BAND_HANDSHAKE_OPERATOR_ID")
+    atlas_key = required("BAND_ATLAS_API_KEY")
+    nexus_key = required("BAND_NEXUS_API_KEY")
+    if len({atlas_id, nexus_id, room_id, operator_id}) != 4:
+        raise ConfigError("BAND agent, room and operator UUIDs must be distinct")
+    if atlas_key == nexus_key:
+        raise ConfigError("BAND agent API keys must be distinct")
+    if role == Role.ATLAS:
+        return HandshakeConfig(role, atlas_id, nexus_id, room_id, operator_id, atlas_key)
+    return HandshakeConfig(role, nexus_id, atlas_id, room_id, operator_id, nexus_key)
+
+
+def load_config(role: Role, path: Path = ROOT_ENV) -> HandshakeConfig:
+    """Use the repository .env as the only source, with expansion disabled."""
+    return parse_config(role, dotenv_values(path, interpolate=False))
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class Envelope:
+    message_type: MessageType
+    run_id: str
+    correlation_id: str
+    request_message_id: str | None = None
+
+    def encode(self) -> str:
+        sender, recipient = roles_for(self.message_type)
+        payload: dict[str, str | bool] = {"synthetic": True}
+        if self.request_message_id is not None:
+            payload["request_message_id"] = self.request_message_id
+        return json.dumps({
+            "version": 1,
+            "message_type": self.message_type,
+            "run_id": self.run_id,
+            "correlation_id": self.correlation_id,
+            "sender": sender,
+            "recipient": recipient,
+            "payload": payload,
+        }, separators=(",", ":"))
+
+
+def roles_for(message_type: MessageType) -> tuple[Role, Role]:
+    if message_type == MessageType.REQUEST:
+        return Role.ATLAS, Role.NEXUS
+    return Role.NEXUS, Role.ATLAS
+
+
+def parse_envelope(content: str, expected: MessageType) -> Envelope | None:
+    try:
+        body = json.loads(content, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(body, dict) or body.keys() != ENVELOPE_FIELDS:
+        return None
+    if type(body["version"]) is not int or body["version"] != 1:
+        return None
+    sender, recipient = roles_for(expected)
+    if (body["message_type"], body["sender"], body["recipient"]) != (expected, sender, recipient):
+        return None
+
+    run_id = uuid4_string(body["run_id"])
+    correlation_id = uuid4_string(body["correlation_id"])
+    payload = body["payload"]
+    if run_id is None or correlation_id is None or not isinstance(payload, dict):
+        return None
+    if payload.get("synthetic") is not True:
+        return None
+    if expected == MessageType.REQUEST and payload.keys() == {"synthetic"}:
+        return Envelope(expected, run_id, correlation_id)
+    if expected == MessageType.ACK and payload.keys() == {"synthetic", "request_message_id"}:
+        request_id = uuid_string(payload["request_message_id"])
+        if request_id is not None:
+            return Envelope(expected, run_id, correlation_id, request_id)
+    return None
+
+
+async def post_once(
+    rest: AsyncRestClient, room_id: str, content: str, recipient: str,
+) -> MessageSentResponse | None:
+    """Use the BAND SDK REST schema with zero retries for this non-idempotent POST."""
+    response = await rest.agent_api_messages.create_agent_chat_message(
+        chat_id=room_id,
+        message=ChatMessageRequest(
+            content=content,
+            mentions=[ChatMessageRequestMentionsItem(id=recipient, kind="mention")],
+        ),
+        request_options={"max_retries": 0},
+    )
+    return response.data
+
+
+@dataclass(slots=True)
+class PendingRun:
+    request: Envelope
+    request_message_id: str
+    deadline: float
+    timer: asyncio.TimerHandle
+
+
+class HandshakeAdapter(SimpleAdapter):
+    def __init__(
+        self,
+        config: HandshakeConfig,
+        post: Callable[[str, str], Awaitable[MessageSentResponse | None]],
+    ):
+        super().__init__()
+        self.config = config
+        self.post = post
+        self.pending: PendingRun | None = None
+        self.runs: set[str] = set()
+        # At most two accepted transport IDs per reserved run.
+        self.deliveries: set[str] = set()
+        self.lock = asyncio.Lock()
+        self.closed = False
+
+    def log(self, event: str, *, level: int = logging.INFO, **fields: str | int) -> None:
+        logger.log(level, json.dumps({
+            "event": event, "role": self.config.role, "room_id": self.config.room_id, **fields,
+        }, separators=(",", ":")))
+
+    async def on_message(
+        self, msg: PlatformMessage, tools: AgentToolsProtocol, history: object,
+        participants_msg: str | None, contacts_msg: str | None, *,
+        is_session_bootstrap: bool, room_id: str,
+    ) -> None:
+        # BAND serializes turns per room. The lock also makes checking/reserving
+        # state and publishing the receipt atomic against overlapping callbacks.
+        async with self.lock:
+            posted = await self.handle(msg, room_id)
+        if not posted:
+            await tools.no_reply("handshake_no_room_reply")
+        # The REST POST and direct no_reply call bypass SDK tool dispatch.
+        # Settle the delivery so the SDK does not emit an automatic room reply.
+        tools.turn.settle()
+
+    async def handle(self, msg: PlatformMessage, room_id: str) -> bool:
+        message_id = uuid_string(msg.id)
+        if self.closed or room_id != self.config.room_id or msg.room_id != room_id:
+            return False
+        if (message_id is None or msg.message_type != "text"
+                or len(msg.content) > MAX_CONTENT or not self.addressed_to_worker(msg)):
+            self.log("message_ignored", outcome="invalid_transport_or_size")
+            return False
+        if message_id in self.deliveries:
+            self.log("message_ignored", outcome="duplicate_delivery", transport_message_id=message_id)
+            return False
+
+        content = LEADING_MENTION.sub("", msg.content, count=1)
+        if (self.config.role == Role.ATLAS and msg.sender_type == "User"
+                and msg.sender_id == self.config.operator_id):
+            run_id = uuid4_string(content.removeprefix(KICKOFF)) if content.startswith(KICKOFF) else None
+            if run_id is not None:
+                return await self.kickoff(run_id, message_id)
+            self.log("message_ignored", outcome="invalid_kickoff", transport_message_id=message_id)
+            return False
+
+        if msg.sender_type != "Agent" or msg.sender_id != self.config.peer_id:
+            self.log("message_ignored", outcome="unauthorized_sender", transport_message_id=message_id)
+            return False
+        expected = MessageType.ACK if self.config.role == Role.ATLAS else MessageType.REQUEST
+        envelope = parse_envelope(content, expected)
+        if envelope is None:
+            self.log("message_ignored", outcome="invalid_envelope", transport_message_id=message_id)
+            return False
+        if expected == MessageType.ACK:
+            self.accept_ack(envelope, message_id)
+            return False
+        return await self.acknowledge(envelope, message_id)
+
+    def addressed_to_worker(self, msg: PlatformMessage) -> bool:
+        mentions = msg.metadata.get("mentions") if isinstance(msg.metadata, dict) else None
+        if not isinstance(mentions, list) or len(mentions) != 1:
+            return False
+        mention = mentions[0]
+        # The SDK's REST backlog projection drops kind. The addressed delivery
+        # still has the recipient UUID. Explicit non-triggering references fail.
+        return (isinstance(mention, dict) and mention.get("id") == self.config.agent_id
+                and mention.get("kind") in (None, "mention"))
+
+    def reserve_run(self, run_id: str, message_id: str) -> bool:
+        if run_id in self.runs:
+            outcome = "duplicate_run"
+        elif len(self.runs) >= MAX_RUNS:
+            outcome = "dedup_capacity_reached"
+        else:
+            self.runs.add(run_id)
+            self.deliveries.add(message_id)
+            return True
+        self.log("message_ignored", outcome=outcome, run_id=run_id, transport_message_id=message_id)
+        return False
+
+    async def send(self, body: Envelope, input_message_id: str) -> str | None:
+        evidence = {
+            "run_id": body.run_id, "correlation_id": body.correlation_id,
+            "transport_message_id": input_message_id,
+        }
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                receipt = await self.post(body.encode(), self.config.peer_id)
+        except asyncio.CancelledError:
+            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="cancelled", **evidence)
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="send_timeout", **evidence)
+            return None
+        except Exception:
+            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="post_failed", **evidence)
+            return None
+        if (receipt is None or receipt.success is not True
+                or [item.id for item in receipt.recipients] != [self.config.peer_id]
+                or (receipt_id := uuid_string(receipt.id)) is None):
+            self.log("invalid_send_receipt", level=logging.WARNING, **evidence)
+            return None
+        return receipt_id
+
+    async def kickoff(self, run_id: str, message_id: str) -> bool:
+        loop = asyncio.get_running_loop()
+        if self.pending and loop.time() >= self.pending.deadline:
+            self.end_pending("handshake_timeout")
+        if self.pending:
+            self.log("message_ignored", outcome="run_already_pending", run_id=run_id)
+            return False
+        if not self.reserve_run(run_id, message_id):
+            return False
+
+        request = Envelope(MessageType.REQUEST, run_id, str(uuid4()))
+        receipt_id = await self.send(request, message_id)
+        if receipt_id is None:
+            return False
+        self.log("request_sent", run_id=run_id, correlation_id=request.correlation_id,
+                 transport_message_id=message_id, receipt_id=receipt_id)
+        if self.closed:
+            self.log("handshake_aborted", run_id=run_id, correlation_id=request.correlation_id,
+                     request_message_id=receipt_id)
+            return True
+        deadline = loop.time() + ACK_TIMEOUT
+        timer = loop.call_at(deadline, self.end_pending, "handshake_timeout")
+        self.pending = PendingRun(request, receipt_id, deadline, timer)
+        return True
+
+    async def acknowledge(self, request: Envelope, message_id: str) -> bool:
+        if not self.reserve_run(request.run_id, message_id):
+            return False
+        self.log("request_received", run_id=request.run_id, correlation_id=request.correlation_id,
+                 transport_message_id=message_id)
+        ack = Envelope(MessageType.ACK, request.run_id, request.correlation_id, message_id)
+        receipt_id = await self.send(ack, message_id)
+        if receipt_id is None:
+            return False
+        self.log("ack_sent", run_id=ack.run_id, correlation_id=ack.correlation_id,
+                 transport_message_id=message_id, receipt_id=receipt_id)
+        return True
+
+    def accept_ack(self, ack: Envelope, message_id: str) -> None:
+        if self.pending and asyncio.get_running_loop().time() >= self.pending.deadline:
+            self.end_pending("handshake_timeout")
+        pending = self.pending
+        if (pending is None or pending.request.run_id != ack.run_id
+                or pending.request.correlation_id != ack.correlation_id
+                or pending.request_message_id != ack.request_message_id):
+            self.log("ack_ignored", outcome="no_matching_pending_request",
+                     run_id=ack.run_id, correlation_id=ack.correlation_id, transport_message_id=message_id)
+            return
+        self.deliveries.add(message_id)
+        self.log("ack_received", run_id=ack.run_id, correlation_id=ack.correlation_id,
+                 transport_message_id=message_id)
+        self.end_pending("handshake_verified", transport_message_id=message_id)
+
+    def end_pending(self, event: str, **fields: str) -> None:
+        pending = self.pending
+        if pending is None:
+            return
+        self.pending = None
+        pending.timer.cancel()
+        self.log(event, run_id=pending.request.run_id, correlation_id=pending.request.correlation_id,
+                 request_message_id=pending.request_message_id, **fields)
+
+    async def on_cleanup(self, room_id: str) -> None:
+        if room_id == self.config.room_id:
+            self.end_pending("handshake_aborted")
+
+    def close(self) -> None:
+        self.closed = True
+        self.end_pending("handshake_aborted")
+
+
+async def serve(agent: Agent, adapter: HandshakeAdapter) -> int:
+    """Ctrl+C cancels this coroutine through asyncio.run on Windows."""
+    adapter.log("worker_starting", pid=os.getpid())
+    connected = False
+    try:
+        async with asyncio.timeout(START_TIMEOUT):
+            await agent.start()
+            link = agent.runtime.link
+            if not agent.is_running or not link.is_connected:
+                adapter.log("startup_failed", outcome="transport_not_connected")
+                return 1
+            if not link.is_room_subscribed(adapter.config.room_id):
+                adapter.log("startup_failed", outcome="integration_room_not_subscribed")
+                return 1
+        connected = True
+        adapter.log("transport_connected", pid=os.getpid())
+        await agent.run_forever(install_signal_handlers=False)
+        adapter.log("transport_disconnected")
+    except TimeoutError:
+        adapter.log("worker_failed" if connected else "startup_failed", outcome="timeout")
+    except Exception:
+        adapter.log("worker_failed" if connected else "startup_failed", outcome="sdk_error")
+    finally:
+        adapter.close()
+        try:
+            async with asyncio.timeout(STOP_TIMEOUT):
+                graceful = await agent.stop(timeout=STOP_GRACE)
+        except TimeoutError:
+            adapter.log("shutdown_incomplete", outcome="timeout")
+        except Exception:
+            adapter.log("shutdown_incomplete", outcome="sdk_error")
+        else:
+            adapter.log("worker_stopped", outcome="graceful" if graceful else "turn_cancelled")
+    return 1
+
+
+async def run_worker(config: HandshakeConfig) -> int:
+    async with httpx.AsyncClient(
+        follow_redirects=False, trust_env=False, timeout=SEND_TIMEOUT,
+    ) as http:
+        rest = AsyncRestClient(base_url=REST_URL, api_key=config.api_key, httpx_client=http)
+
+        async def post(content: str, recipient: str) -> MessageSentResponse | None:
+            return await post_once(rest, config.room_id, content, recipient)
+
+        adapter = HandshakeAdapter(config, post)
+        # Authenticate the credential against its claimed agent before opening
+        # the socket. Do not let a local ID/key mix-up send under another agent.
+        async with asyncio.timeout(SEND_TIMEOUT):
+            profile = await rest.agent_api_identity.get_agent_me(request_options={"max_retries": 0})
+        if profile.data is None or uuid_string(profile.data.id) != config.agent_id:
+            adapter.log("startup_failed", outcome="authenticated_identity_mismatch")
+            return 1
+        adapter.log("identity_verified")
+        agent = Agent.create(
+            adapter=adapter, agent_id=config.agent_id, api_key=config.api_key,
+            ws_url=WS_URL, rest_url=REST_URL,
+            config=AgentConfig(conflict_policy=ConflictPolicy.REJECT),
+            session_config=SessionConfig(
+                _env_file=None,
+                enable_context_cache=False, enable_context_hydration=False,
+                enable_working_state=False, max_cycle_seconds=15,
+                max_message_retries=1, consume_all_queued=False, report_turn_failures_to_room=False,
+            ),
+        )
+        return await serve(agent, adapter)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", type=Role, choices=list(Role), required=True)
+    args = parser.parse_args()
+    # Only our structured output is enabled in this CLI. SDK diagnostics can
+    # include upstream errors, room content or connection details.
+    logging.basicConfig(handlers=[logging.NullHandler()], force=True)
+    logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        config = load_config(args.role)
+        return asyncio.run(run_worker(config))
+    except ConfigError as error:
+        outcome, code = str(error), 2
+    except KeyboardInterrupt:
+        outcome, code = "interrupted", 130
+    except TimeoutError:
+        outcome, code = "startup_timeout", 1
+    except Exception:
+        outcome, code = "startup_error", 1
+    logger.info(json.dumps({"event": "worker_exit", "role": args.role, "outcome": outcome}))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
