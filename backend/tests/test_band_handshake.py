@@ -13,6 +13,7 @@ import pytest
 from band.client.rest import AsyncRestClient, MessageSentResponse
 from band.client.streaming import MessageCreatedPayload
 from band.core import PlatformMessage
+from band.core.exceptions import InputNotAccepted
 from band.core.turn import Turn
 from band.runtime.originals import backlog_event
 
@@ -125,6 +126,9 @@ def acknowledgement(outgoing, *, correlation=None, request_id=REQUEST):
 
 
 async def deliver(adapter, msg, *, room_id=ROOM):
+    # Protocol tests drive an already running worker without starting a socket.
+    if adapter.admission is handshake.Admission.STARTING:
+        assert adapter.open_admission()
     tools = Tools()
     await adapter.on_message(
         msg, tools, [], None, None, is_session_bootstrap=False, room_id=room_id
@@ -518,7 +522,7 @@ def test_worker_cancellation_cleans_up_pending_handshake(atlas, caplog):
 
     class CancellableLifecycle(Lifecycle):
         async def run_forever(self, *, install_signal_handlers):
-            await deliver(adapter, kickoff())
+            await dispatch(adapter, kickoff(), Tools())
             raise asyncio.CancelledError
 
     async def check():
@@ -528,3 +532,255 @@ def test_worker_cancellation_cleans_up_pending_handshake(atlas, caplog):
     asyncio.run(check())
     assert adapter.pending is None
     assert "handshake_aborted" in caplog.text and "worker_stopped" in caplog.text
+
+
+async def dispatch(adapter, msg, tools):
+    """Exercise the installed SDK's turn judgement around our callback."""
+    await adapter.run_judged_turn(
+        msg=msg, tools=tools, history=[], participants_msg=None, contacts_msg=None,
+        is_session_bootstrap=False, room_id=ROOM,
+    )
+
+
+def test_startup_admission_defers_then_requests_recovery(atlas, caplog):
+    caplog.set_level(logging.INFO)
+    adapter, transport = atlas
+    incoming = kickoff()
+
+    async def check():
+        recovery = asyncio.Event()
+
+        class StartingLifecycle(Lifecycle):
+            async def start(self):
+                await super().start()
+                readiness = None
+                for _ in range(2):
+                    tools = Tools()
+                    with pytest.raises(InputNotAccepted) as refusal:
+                        await dispatch(adapter, incoming, tools)
+                    signal = refusal.value.ready
+                    assert signal is not None and not signal.done()
+                    assert signal.get_loop() is asyncio.get_running_loop()
+                    if readiness is None:
+                        readiness = signal
+                    assert signal is readiness
+                    assert not tools.declines and not tools.turn.complete and not tools.turn.judged
+                assert not transport.posts and not adapter.runs and not adapter.deliveries
+                assert adapter.pending is None
+                assert "transport_connected" not in caplog.text
+
+                # Simulate the SDK observing the future and requesting recovery.
+                def request_recovery(signal):
+                    assert signal.result() is None
+                    assert adapter.admission is handshake.Admission.READY
+                    recovery.set()
+
+                readiness.add_done_callback(request_recovery)
+
+            async def run_forever(self, *, install_signal_handlers):
+                await super().run_forever(install_signal_handlers=install_signal_handlers)
+                assert adapter.admission is handshake.Admission.READY
+                await asyncio.wait_for(recovery.wait(), timeout=1)
+                assert "transport_connected" in caplog.text
+                await dispatch(adapter, incoming, Tools())
+                await dispatch(adapter, incoming, Tools())
+
+        assert await handshake.serve(StartingLifecycle(), adapter) == 1
+
+    asyncio.run(check())
+    body, recipient = transport.posts[0]
+    assert len(transport.posts) == 1 and recipient == NEXUS
+    assert body["message_type"] == "HANDSHAKE_REQUEST" and body["run_id"] == RUN
+    assert "handshake_verified" not in caplog.text
+    assert adapter.admission is handshake.Admission.CLOSED
+
+
+@pytest.mark.parametrize("invalid_input", [
+    {"room_id": uid(98)},
+    {"sender_id": uid(99)},
+    {"metadata": {"mentions": [{"id": NEXUS, "kind": "mention"}]}},
+    {"content": handshake.KICKOFF + "invalid"},
+])
+def test_startup_admission_does_not_defer_invalid_input(atlas, invalid_input):
+    adapter, transport = atlas
+    tools = Tools()
+    asyncio.run(dispatch(adapter, replace(kickoff(), **invalid_input), tools))
+    assert adapter.admission is handshake.Admission.STARTING
+    assert tools.declines and tools.turn.complete
+    assert not adapter.runs and not adapter.deliveries and not transport.posts
+
+
+@pytest.mark.parametrize(
+    "failure, outcome",
+    [
+        ("exception", "sdk_error"),
+        ("timeout", "timeout"),
+        ("agent_not_running", "transport_not_connected"),
+        ("transport_disconnected", "transport_not_connected"),
+        ("room_not_subscribed", "integration_room_not_subscribed"),
+        ("room_teardown", "admission_closed"),
+    ],
+)
+def test_startup_failure_never_signals_readiness(atlas, caplog, monkeypatch, failure, outcome):
+    caplog.set_level(logging.INFO)
+    adapter, transport = atlas
+    if failure == "timeout":
+        monkeypatch.setattr(handshake, "START_TIMEOUT", 0)
+
+    async def check():
+        class FailedStartup(Lifecycle):
+            async def start(self):
+                await super().start()
+                with pytest.raises(InputNotAccepted) as refusal:
+                    await dispatch(adapter, kickoff(), Tools())
+                self.readiness = refusal.value.ready
+                assert self.readiness is not None
+                if failure == "exception":
+                    raise RuntimeError(FAKE_KEY)
+                if failure == "timeout":
+                    await asyncio.Event().wait()
+                if failure == "agent_not_running":
+                    self.is_running = False
+                if failure == "transport_disconnected":
+                    self.runtime.link.is_connected = False
+                if failure == "room_not_subscribed":
+                    self.runtime.link.is_room_subscribed = lambda _: False
+                if failure == "room_teardown":
+                    await adapter.on_cleanup(ROOM)
+
+            async def stop(self, *, timeout):
+                assert timeout == handshake.STOP_GRACE
+                assert adapter.admission is handshake.Admission.CLOSED
+                assert not self.readiness.done()
+                tools = Tools()
+                with pytest.raises(InputNotAccepted) as refusal:
+                    await dispatch(adapter, kickoff(), tools)
+                assert refusal.value.ready is None
+                assert not tools.declines and not tools.turn.complete
+                return await super().stop(timeout=timeout)
+
+        agent = FailedStartup()
+        assert await handshake.serve(agent, adapter) == 1
+        assert agent.calls == ["start", "stop"] and not agent.readiness.done()
+
+    asyncio.run(check())
+    assert not adapter.runs and not adapter.deliveries and not transport.posts
+    assert adapter.pending is None
+    assert any(item["event"] == "startup_failed" and item["outcome"] == outcome
+               for item in events(caplog))
+    assert "transport_connected" not in caplog.text and "handshake_verified" not in caplog.text
+    assert "worker_stopped" in caplog.text and FAKE_KEY not in caplog.text
+
+
+@pytest.mark.parametrize("late_input", ["new_kickoff", "matching_ack"])
+def test_callback_waiting_for_lock_rechecks_admission(atlas, caplog, late_input):
+    caplog.set_level(logging.INFO)
+    adapter, transport = atlas
+
+    async def check():
+        await deliver(adapter, kickoff())
+        pending = adapter.pending
+        assert pending is not None
+        runs, deliveries = adapter.runs.copy(), adapter.deliveries.copy()
+        if late_input == "new_kickoff":
+            incoming = replace(kickoff(), id=uid(31), content=handshake.KICKOFF + uid(32))
+        else:
+            incoming = acknowledgement(transport.posts[0][0])
+        entered = asyncio.Event()
+        tools = Tools()
+
+        async def waiting_callback():
+            entered.set()
+            await dispatch(adapter, incoming, tools)
+
+        async with adapter.lock:
+            task = asyncio.create_task(waiting_callback())
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert not task.done()
+            await adapter.on_cleanup(uid(99))
+            assert adapter.pending is pending
+            await adapter.on_cleanup(ROOM)
+            assert adapter.admission is handshake.Admission.CLOSED
+            assert adapter.pending is None and pending.timer.cancelled()
+
+        with pytest.raises(InputNotAccepted) as refusal:
+            await task
+        assert refusal.value.ready is None
+        assert not tools.declines and not tools.turn.complete
+        assert (adapter.runs, adapter.deliveries) == (runs, deliveries)
+
+    asyncio.run(check())
+    assert len(transport.posts) == 1
+    assert "handshake_aborted" in caplog.text and "handshake_verified" not in caplog.text
+
+
+def test_shutdown_during_post_cannot_reopen_ack_window(atlas, caplog):
+    caplog.set_level(logging.INFO)
+    adapter, transport = atlas
+
+    async def check():
+        assert adapter.open_admission()
+        transport.release_send = asyncio.Event()
+        task = asyncio.create_task(dispatch(adapter, kickoff(), Tools()))
+        await asyncio.wait_for(transport.send_entered.wait(), timeout=1)
+        adapter.close()
+        transport.release_send.set()
+        await task
+        assert adapter.pending is None
+        assert RUN in adapter.runs
+        with pytest.raises(InputNotAccepted):
+            await dispatch(adapter, acknowledgement(transport.posts[0][0]), Tools())
+
+    asyncio.run(check())
+    assert len(transport.posts) == 1
+    assert "request_sent" in caplog.text and "handshake_aborted" in caplog.text
+    assert "handshake_verified" not in caplog.text
+
+
+def test_lifecycle_preserves_send_cancellation_and_reservation(atlas, caplog):
+    caplog.set_level(logging.INFO)
+    adapter, transport = atlas
+
+    async def check():
+        assert adapter.open_admission()
+        transport.release_send = asyncio.Event()
+        tools = Tools()
+        task = asyncio.create_task(dispatch(adapter, kickoff(), tools))
+        await asyncio.wait_for(transport.send_entered.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not tools.declines and not tools.turn.complete
+        await dispatch(adapter, replace(kickoff(), id=uid(33)), Tools())
+        assert RUN in adapter.runs and adapter.pending is None
+
+    asyncio.run(check())
+    assert len(transport.posts) == 1 and "handshake_verified" not in caplog.text
+    assert any(item["event"] == "send_outcome_uncertain" and item["outcome"] == "cancelled"
+               for item in events(caplog))
+
+
+def test_shutdown_timeout_keeps_admission_closed(atlas, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(handshake, "STOP_TIMEOUT", 0)
+    adapter, transport = atlas
+
+    async def check():
+        stop_cancelled = asyncio.Event()
+
+        class SlowShutdown(Lifecycle):
+            async def stop(self, *, timeout):
+                assert timeout == handshake.STOP_GRACE
+                assert adapter.admission is handshake.Admission.CLOSED
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stop_cancelled.set()
+
+        assert await handshake.serve(SlowShutdown(), adapter) == 1
+        assert stop_cancelled.is_set()
+
+    asyncio.run(check())
+    assert not transport.posts
+    assert any(item["event"] == "shutdown_incomplete" and item["outcome"] == "timeout"
+               for item in events(caplog))

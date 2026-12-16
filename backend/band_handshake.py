@@ -23,6 +23,7 @@ from band.client.rest import (
     MessageSentResponse,
 )
 from band.core import AgentToolsProtocol, PlatformMessage, SimpleAdapter
+from band.core.exceptions import InputNotAccepted
 from dotenv import dotenv_values
 
 ROOT_ENV = Path(__file__).resolve().parent.parent / ".env"
@@ -51,6 +52,12 @@ class Role(StrEnum):
 class MessageType(StrEnum):
     REQUEST = "HANDSHAKE_REQUEST"
     ACK = "HANDSHAKE_ACK"
+
+
+class Admission(StrEnum):
+    STARTING = "starting"
+    READY = "ready"
+    CLOSED = "closed"
 
 
 class ConfigError(ValueError):
@@ -222,7 +229,29 @@ class HandshakeAdapter(SimpleAdapter):
         # At most two accepted transport IDs per reserved run.
         self.deliveries: set[str] = set()
         self.lock = asyncio.Lock()
-        self.closed = False
+        self.admission = Admission.STARTING
+        self._startup_readiness: asyncio.Future[None] | None = None
+
+    def _startup_signal(self) -> asyncio.Future[None]:
+        if self._startup_readiness is None:
+            self._startup_readiness = asyncio.get_running_loop().create_future()
+        return self._startup_readiness
+
+    def open_admission(self) -> bool:
+        if self.admission is not Admission.STARTING:
+            return False
+        signal = self._startup_signal()
+        if signal.done():
+            return False
+        self.admission = Admission.READY
+        signal.set_result(None)
+        return True
+
+    def require_admission(self) -> None:
+        if self.admission is Admission.STARTING:
+            raise InputNotAccepted("handshake worker is starting", ready=self._startup_signal())
+        if self.admission is Admission.CLOSED:
+            raise InputNotAccepted("handshake worker admission is closed")
 
     def log(self, event: str, *, level: int = logging.INFO, **fields: str | int) -> None:
         logger.log(level, json.dumps({
@@ -234,49 +263,61 @@ class HandshakeAdapter(SimpleAdapter):
         participants_msg: str | None, contacts_msg: str | None, *,
         is_session_bootstrap: bool, room_id: str,
     ) -> None:
-        # BAND serializes turns per room. The lock also makes checking/reserving
-        # state and publishing the receipt atomic against overlapping callbacks.
-        async with self.lock:
-            posted = await self.handle(msg, room_id)
+        if self.admission is Admission.CLOSED:
+            self.require_admission()
+        incoming = self.validate_input(msg, room_id)
+        posted = False
+        if incoming is not None:
+            # Defer valid startup input before any work or settlement. Recheck
+            # inside the lock because shutdown does not wait for that lock.
+            self.require_admission()
+            async with self.lock:
+                self.require_admission()
+                posted = await self.handle(*incoming)
         if not posted:
             await tools.no_reply("handshake_no_room_reply")
         # The REST POST and direct no_reply call bypass SDK tool dispatch.
         # Settle the delivery so the SDK does not emit an automatic room reply.
         tools.turn.settle()
 
-    async def handle(self, msg: PlatformMessage, room_id: str) -> bool:
+    def validate_input(self, msg: PlatformMessage, room_id: str) -> tuple[str, str | Envelope] | None:
+        if room_id != self.config.room_id or msg.room_id != room_id:
+            return None
         message_id = uuid_string(msg.id)
-        if self.closed or room_id != self.config.room_id or msg.room_id != room_id:
-            return False
         if (message_id is None or msg.message_type != "text"
                 or len(msg.content) > MAX_CONTENT or not self.addressed_to_worker(msg)):
             self.log("message_ignored", outcome="invalid_transport_or_size")
-            return False
-        if message_id in self.deliveries:
-            self.log("message_ignored", outcome="duplicate_delivery", transport_message_id=message_id)
-            return False
+            return None
 
         content = LEADING_MENTION.sub("", msg.content, count=1)
         if (self.config.role == Role.ATLAS and msg.sender_type == "User"
                 and msg.sender_id == self.config.operator_id):
             run_id = uuid4_string(content.removeprefix(KICKOFF)) if content.startswith(KICKOFF) else None
             if run_id is not None:
-                return await self.kickoff(run_id, message_id)
+                return message_id, run_id
             self.log("message_ignored", outcome="invalid_kickoff", transport_message_id=message_id)
-            return False
+            return None
 
         if msg.sender_type != "Agent" or msg.sender_id != self.config.peer_id:
             self.log("message_ignored", outcome="unauthorized_sender", transport_message_id=message_id)
-            return False
+            return None
         expected = MessageType.ACK if self.config.role == Role.ATLAS else MessageType.REQUEST
         envelope = parse_envelope(content, expected)
         if envelope is None:
             self.log("message_ignored", outcome="invalid_envelope", transport_message_id=message_id)
+            return None
+        return message_id, envelope
+
+    async def handle(self, message_id: str, incoming: str | Envelope) -> bool:
+        if message_id in self.deliveries:
+            self.log("message_ignored", outcome="duplicate_delivery", transport_message_id=message_id)
             return False
-        if expected == MessageType.ACK:
-            self.accept_ack(envelope, message_id)
+        if isinstance(incoming, str):
+            return await self.kickoff(incoming, message_id)
+        if incoming.message_type is MessageType.ACK:
+            self.accept_ack(incoming, message_id)
             return False
-        return await self.acknowledge(envelope, message_id)
+        return await self.acknowledge(incoming, message_id)
 
     def addressed_to_worker(self, msg: PlatformMessage) -> bool:
         mentions = msg.metadata.get("mentions") if isinstance(msg.metadata, dict) else None
@@ -301,6 +342,7 @@ class HandshakeAdapter(SimpleAdapter):
         return False
 
     async def send(self, body: Envelope, input_message_id: str) -> str | None:
+        self.require_admission()
         evidence = {
             "run_id": body.run_id, "correlation_id": body.correlation_id,
             "transport_message_id": input_message_id,
@@ -340,7 +382,7 @@ class HandshakeAdapter(SimpleAdapter):
             return False
         self.log("request_sent", run_id=run_id, correlation_id=request.correlation_id,
                  transport_message_id=message_id, receipt_id=receipt_id)
-        if self.closed:
+        if self.admission is Admission.CLOSED:
             self.log("handshake_aborted", run_id=run_id, correlation_id=request.correlation_id,
                      request_message_id=receipt_id)
             return True
@@ -388,10 +430,13 @@ class HandshakeAdapter(SimpleAdapter):
 
     async def on_cleanup(self, room_id: str) -> None:
         if room_id == self.config.room_id:
-            self.end_pending("handshake_aborted")
+            self.close()
 
     def close(self) -> None:
-        self.closed = True
+        self.admission = Admission.CLOSED
+        # Drop our reference without completing the future. Even cancellation
+        # could wake SDK recovery before stop() begins.
+        self._startup_readiness = None
         self.end_pending("handshake_aborted")
 
 
@@ -408,6 +453,9 @@ async def serve(agent: Agent, adapter: HandshakeAdapter) -> int:
                 return 1
             if not link.is_room_subscribed(adapter.config.room_id):
                 adapter.log("startup_failed", outcome="integration_room_not_subscribed")
+                return 1
+            if not adapter.open_admission():
+                adapter.log("startup_failed", outcome="admission_closed")
                 return 1
         connected = True
         adapter.log("transport_connected", pid=os.getpid())

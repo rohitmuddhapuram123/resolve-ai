@@ -18,14 +18,24 @@ The screenshots showed exactly three visible handshake messages over approximate
 
 The subsequent review recorded 53 passing offline tests and zero matching local handshake worker processes after testing. Graceful `worker_stopped` events and the final BAND room-level stopped state remain unverified. The reviewed handshake path made no Supabase, Hindsight, or LLM calls.
 
-## Accepted limitations
+## M1B.6B startup admission
 
-1. Direct REST posting bypasses SDK turn-authority checks. Stop-during-send behavior remains unverified.
-2. Startup readiness is logged. The message callback still lacks an explicit gate that waits for readiness before admitting a turn.
-3. Replay protection is bounded and process-local. Restarting a worker clears it.
-4. Both local workers read a shared credential file. Deployment requires role-specific credential isolation.
+| State | Callback behavior |
+| --- | --- |
+| Starting | The worker validates the room, recipient, sender, and message. Eligible callbacks raise BAND SDK `InputNotAccepted` with one shared readiness future before reserving a run, posting, or settling the message. Invalid input is declined without a readiness promise. |
+| Ready | After `Agent.start()` returns, the worker checks that the agent is running, the transport is connected, and the integration room is subscribed. It sets the ready state before completing the future and logging readiness. Completing the future requests SDK recovery. Callbacks recheck admission under the lock and before sending. |
+| Closed | Startup failure, observed terminal disconnect, integration-room teardown, or shutdown closes admission. The worker cancels any pending acknowledgement timer and leaves an unresolved startup future untouched, since completing or cancelling it could wake recovery during cleanup. Callbacks waiting on the lock cannot reserve a run or verify an acknowledgement after closure. |
 
-The acceptance applies to the synthetic smoke test. Production readiness is pending. M1B.6 will address findings 1 and 2 with offline tests before separately authorized live verification. Durable idempotency belongs to the later database-backed workflow.
+The M1B.6B.1 review passed all 69 offline tests, including 20 focused lifecycle cases. The direct REST send retains its eight-second timeout and one attempt with `max_retries=0`. Simulated recovery and shutdown were verified offline. A live regression test for this change is pending. [BAND SDK adapter contract](https://docs.band.ai/reference/sdk/agent-and-config)
+
+## Remaining limitations
+
+- Actual early-message redelivery and continuous admission enforcement through transient disconnects remain unverified.
+- Direct REST posting still bypasses SDK turn-authority checks. Atomic server-side authority and the outcome of a POST already underway when STOP arrives remain unverified.
+- Replay protection is bounded and process-local. Durable idempotency belongs to the later database-backed workflow.
+- Both local workers still read a shared credential file. Deployment requires role-specific credential isolation.
+
+This checkpoint covers startup admission for the two-agent synthetic smoke test. The earlier graceful shutdown evidence and final BAND room-level stopped state remain unverified. Production readiness and the three-agent workflow are pending.
 
 ## Planned integration
 
