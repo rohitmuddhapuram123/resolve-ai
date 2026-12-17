@@ -25,7 +25,7 @@ from dotenv import dotenv_values
 from backend.atlas import AtlasInvestigator, InvestigationEvent, IssueType, Outcome
 from backend.band_handshake import Admission, ConfigError, REST_URL, ROOT_ENV, SEND_TIMEOUT, WS_URL, serve, unique_object, uuid_string
 from backend.business_persistence import AtlasPaymentRepository, BusinessDispatchScope, NexusPaymentRepository
-from backend.database import BusinessRPC, Database, DatabaseConfig, DatabaseUnavailable
+from backend.database import BusinessRPC, Database, DatabaseConfig, DatabaseUnavailable, LocalPostgrestConfig
 from backend.memory import CLOUD_URL, SMOKE_TEST_BANK, MemoryAdapter, RetainState
 from backend.nexus import InvalidHandoff, NexusScope
 from backend.outcome_memory import OutcomeMemory
@@ -55,7 +55,7 @@ class WorkerPersistenceError(RuntimeError):
 class WorkerConfig:
     role: WorkerRole
     scope: BusinessDispatchScope
-    database: DatabaseConfig
+    database: DatabaseConfig | LocalPostgrestConfig
     api_key: str | None = field(default=None, repr=False)
     dispatcher_id: UUID | None = None
     payment_grace: timedelta | None = None
@@ -101,10 +101,16 @@ def parse_worker_config(role: WorkerRole, mode: WorkerMode, values: Mapping[str,
     except ValueError:
         raise ConfigError("business_band_ids_must_be_distinct") from None
     try:
-        database = DatabaseConfig(
-            _setting(values, "SUPABASE_URL"), _setting(values, "SUPABASE_PROJECT_REF"),
-            _setting(values, "SUPABASE_SERVICE_ROLE_KEY", 4096),
-        )
+        if "RESOLVEAI_LOCAL_POSTGREST_URL" in values or "RESOLVEAI_LOCAL_POSTGREST_JWT" in values:
+            database = LocalPostgrestConfig(
+                _setting(values, "RESOLVEAI_LOCAL_POSTGREST_URL"),
+                _setting(values, "RESOLVEAI_LOCAL_POSTGREST_JWT", 4096),
+            )
+        else:
+            database = DatabaseConfig(
+                _setting(values, "SUPABASE_URL"), _setting(values, "SUPABASE_PROJECT_REF"),
+                _setting(values, "SUPABASE_SERVICE_ROLE_KEY", 4096),
+            )
     except DatabaseUnavailable:
         raise ConfigError("invalid_supabase_configuration") from None
 
@@ -137,9 +143,10 @@ def parse_worker_config(role: WorkerRole, mode: WorkerMode, values: Mapping[str,
 class BusinessAdapter(SimpleAdapter):
     """Durable intake only. Business messages are sent exclusively by the outbox dispatcher."""
 
-    def __init__(self, config: WorkerConfig, database: Database):
+    def __init__(self, config: WorkerConfig, database: Database, *, payment_runtime: bool = False):
         super().__init__()
         self._config = config
+        self._runtime_db = database if payment_runtime else None
         self._lifecycle = PaymentLifecycleRepository(database, config.scope)
         self._nexus = NexusPaymentRepository(database, config.scope) if config.role is WorkerRole.NEXUS else None
         self._admission = Admission.STARTING
@@ -200,9 +207,21 @@ class BusinessAdapter(SimpleAdapter):
                 elif self._nexus is not None:
                     state = (await self._nexus.admit(msg)).value
                 elif self._sentinel_scope is not None:
-                    if isinstance(parse_message(msg, self._sentinel_scope), FollowupRequest):
-                        raise InputNotAccepted("Scheduler execution is unavailable in admission-only mode")
-                    state = (await self._lifecycle.admit_monitor(msg)).state.value
+                    request = parse_message(msg, self._sentinel_scope)
+                    if isinstance(request, FollowupRequest):
+                        if self._runtime_db is None:
+                            raise InputNotAccepted("Scheduler execution is unavailable in admission-only mode")
+                        saved = await self._runtime_db.business_rpc(BusinessRPC.FOLLOWUP_ADMIT, {
+                            "p_scope": self._config.scope.as_record(), "p_receipt": str(request.delivery.transport_id),
+                            "p_sender": str(self._config.dispatcher_id), "p_reservation": str(request.reservation_id),
+                            "p_commitment": str(request.commitment_id), "p_case": str(request.delivery.case_id),
+                            "p_scheduled": request.scheduled_for.isoformat(),
+                        })
+                        if saved is not True:
+                            raise DatabaseUnavailable
+                        state = "waiting_receipt"
+                    else:
+                        state = (await self._lifecycle.admit_monitor(msg)).state.value
                 else:
                     raise WorkerPersistenceError("No Sentinel route is configured")
             except (InvalidHandoff, InvalidLifecycleDelivery, InvalidMonitorMessage, ValueError):
@@ -220,12 +239,13 @@ class BusinessAdapter(SimpleAdapter):
             await tools.no_reply("business_intake_no_room_reply")
 
 
-async def run_listener(config: WorkerConfig, database: Database) -> int:
+async def run_listener(config: WorkerConfig, database: Database, *, payment_runtime: bool = False) -> int:
     if not config.api_key or (config.role is WorkerRole.SENTINEL and config.dispatcher_id is None):
         raise ConfigError("business_listener_configuration_incomplete")
     operation = BusinessRPC.NEXUS_ADMIT if config.role is WorkerRole.NEXUS else BusinessRPC.LIFECYCLE_ADMIT
-    await database.require_business_rpcs((operation,))
-    adapter = BusinessAdapter(config, database)
+    required = (operation, BusinessRPC.FOLLOWUP_ADMIT) if payment_runtime and config.role is WorkerRole.SENTINEL else (operation,)
+    await database.require_business_rpcs(required)
+    adapter = BusinessAdapter(config, database, payment_runtime=payment_runtime) if payment_runtime else BusinessAdapter(config, database)
     async with httpx.AsyncClient(verify=True, follow_redirects=False, trust_env=False, timeout=SEND_TIMEOUT) as http:
         rest = AsyncRestClient(base_url=REST_URL, api_key=config.api_key, httpx_client=http)
         async with asyncio.timeout(SEND_TIMEOUT):

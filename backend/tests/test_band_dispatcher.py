@@ -7,7 +7,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from backend.band_dispatcher import AgentIdentity, DispatchResult, DispatchState, FinishOutcome, OutboxClaim, open_dispatcher
+from backend.band_dispatcher import AgentIdentity, DispatchResult, DispatchState, FinishOutcome, OutboxClaim, load_dispatcher_identity, open_dispatcher
 from backend.band_handshake import REST_URL
 from backend.dispatch_identity import DISPATCH_ID_ROUTES, dispatch_event_key, investigation_dispatch_id, resolution_dispatch_id
 
@@ -389,3 +389,22 @@ def test_interrupted_attempt_is_not_posted_even_if_repository_misclaims_it():
     band = BandMock()
     assert run(repo, band).state is DispatchState.STALE
     assert not band.gets and not band.posts and not repo.starts
+
+
+def test_dispatcher_identity_loads_secret_with_environment_precedence(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        f"BAND_DISPATCHER_AGENT_ID={SENDER}\nBAND_DISPATCHER_API_KEY={KEY}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("BAND_DISPATCHER_AGENT_ID", raising=False)
+    monkeypatch.delenv("BAND_DISPATCHER_API_KEY", raising=False)
+    participants = {"dispatcher": SENDER, "sentinel": TARGET}
+    identity = load_dispatcher_identity(ROOM, participants, env_file=env_path)
+    assert identity == AgentIdentity(SENDER, KEY)
+    assert KEY not in repr(identity)
+    monkeypatch.setenv("BAND_DISPATCHER_API_KEY", "")
+    with pytest.raises(ValueError, match="BAND_DISPATCHER_API_KEY"):
+        load_dispatcher_identity(ROOM, participants, env_file=env_path)
+    with pytest.raises(ValueError, match="distinct"):
+        load_dispatcher_identity(ROOM, {"dispatcher": SENDER, "sentinel": SENDER}, env_file=env_path)

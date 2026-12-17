@@ -1,8 +1,9 @@
-"""Local-only integration tests. Start a fresh, private Unix-socket cluster."""
+"""Local-only integration tests. Use a fresh database in a private cluster or the isolated Docker container."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -99,22 +100,31 @@ class FollowupTests(unittest.TestCase):
     def setUpClass(cls):
         cls.env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
         cls.env.update(LC_ALL="C", TZ="UTC")
-        tmp = tempfile.TemporaryDirectory(prefix="rai-", dir="/tmp")
-        cls.addClassCleanup(tmp.cleanup)
-        cls.sock = tmp.name
-        cls.data = tmp.name + "/db"
+        cls.docker = os.environ.get("RESOLVEAI_SCHEDULER_TEST_DOCKER") == "1"
+        if cls.docker:
+            cls.sock = cls.run_cmd("mktemp", "-d", "/tmp/resolveai-scheduler.XXXXXXXX")
+            cls.addClassCleanup(cls.run_cmd, "rm", "-r", "--", cls.sock)
+        else:
+            if os.name == "nt" or not all(shutil.which(tool) for tool in ("initdb", "pg_ctl", "psql")):
+                raise unittest.SkipTest("Use RESOLVEAI_SCHEDULER_TEST_DOCKER=1 with the isolated PostgreSQL container")
+            tmp = tempfile.TemporaryDirectory(prefix="rai-")
+            cls.addClassCleanup(tmp.cleanup)
+            cls.sock = tmp.name
+        cls.data = f"{cls.sock}/db"
         cls.run_cmd("initdb", "-D", cls.data, "-U", "test_owner", "--no-locale",
                     "-E", "UTF8", "--auth-local=trust", "--auth-host=reject")
         cls.start_db()
         cls.addClassCleanup(cls.stop_db)
         cls.sql("CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS;")
-        cls.sql((ROOT / "database/schema.sql").read_text())
+        cls.sql((ROOT / "database/schema.sql").read_text(encoding="utf-8"))
         cls.sql("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role")
         for name in ("001_security_hardening", "002_commitment_claiming"):
             cls.sql((ROOT / f"database/migrations/{name}.sql").read_text())
 
     @classmethod
     def run_cmd(cls, *args, statement=None):
+        if cls.docker:
+            args = ("docker", "exec", "-i", "-u", "postgres", "resolveai-pg17-test", *args)
         result = subprocess.run(args, input=statement, text=True, capture_output=True,
                                 env=cls.env, timeout=30)
         if result.returncode:

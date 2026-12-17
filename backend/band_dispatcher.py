@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
 import httpx
 from band.client.rest import AsyncRestClient, ChatMessageRequest
+from dotenv import dotenv_values
 
 from backend.atlas import IssueType, NextAction, Priority
 from backend.band_handshake import LEADING_MENTION, MAX_CONTENT, REST_URL, SEND_TIMEOUT, unique_object, uuid_string
@@ -80,6 +83,54 @@ class OutboxRepository(Protocol):
 class AgentIdentity:
     agent_id: UUID
     api_key: str = field(repr=False)
+
+
+def load_dispatcher_identity(
+    room_id: UUID, participants: Mapping[str, UUID], *, env_file: Path | None = None,
+) -> AgentIdentity:
+    """Read the dispatcher credential with process environment precedence."""
+    if env_file is None:
+        env_file = Path(__file__).resolve().parents[1] / ".env"
+    values = {
+        **dotenv_values(env_file, encoding="utf-8-sig", interpolate=False),
+        **os.environ,
+    }
+    agent_id = uuid_string(values.get("BAND_DISPATCHER_AGENT_ID"))
+    if agent_id is None:
+        raise ValueError("Invalid BAND_DISPATCHER_AGENT_ID")
+    identifier = UUID(agent_id)
+    if (participants.get("dispatcher") != identifier or identifier == room_id
+        or any(role != "dispatcher" and agent == identifier for role, agent in participants.items())):
+        raise ValueError("BAND dispatcher does not match its distinct route identity")
+    key = values.get("BAND_DISPATCHER_API_KEY")
+    if not key or len(key) > 512 or not key.isascii() or any(not c.isprintable() or c.isspace() for c in key):
+        raise ValueError("Invalid or missing BAND_DISPATCHER_API_KEY")
+    return AgentIdentity(identifier, key)
+
+
+async def verify_dispatcher_identity(room_id: UUID, identity: AgentIdentity) -> None:
+    """Verify identity and room access without opening a BAND worker session or sending messages."""
+    stage = "identity"
+    try:
+        async with asyncio.timeout(SEND_TIMEOUT):
+            async with httpx.AsyncClient(
+                verify=True, follow_redirects=False, trust_env=False, timeout=SEND_TIMEOUT,
+            ) as http:
+                rest = AsyncRestClient(
+                    base_url=REST_URL, api_key=identity.api_key, httpx_client=http, follow_redirects=False,
+                )
+                options = {"max_retries": 0}
+                profile = await rest.agent_api_identity.get_agent_me(request_options=options)
+                if uuid_string(profile.data.id) != str(identity.agent_id):
+                    raise ValueError("Dispatcher identity mismatch")
+                stage = "room membership"
+                room = await rest.agent_api_chats.get_agent_chat(str(room_id), request_options=options)
+                if uuid_string(room.data.id) != str(room_id):
+                    raise ValueError("Dispatcher room mismatch")
+    except Exception as error:
+        status = getattr(error, "status_code", None)
+        detail = f" (HTTP {status})" if type(status) is int else ""
+        raise RuntimeError(f"BAND dispatcher {stage} verification failed{detail}") from None
 
 
 _ROUTES = {
@@ -308,9 +359,13 @@ class BusinessDispatcher:
 async def open_dispatcher(
     repository: OutboxRepository, room_id: UUID, participants: Mapping[str, UUID],
     identities: Mapping[str, AgentIdentity], *, transport: httpx.AsyncBaseTransport | None = None,
-    clock: Callable[[], datetime] = _now,
+    clock: Callable[[], datetime] = _now, dispatcher_env_file: Path | None = None,
 ) -> AsyncIterator[BusinessDispatcher]:
     """Build server-side SDK clients without redirects or ambient proxy credentials."""
+    if "dispatcher" in participants and "dispatcher" not in identities:
+        identities = {**identities, "dispatcher": load_dispatcher_identity(
+            room_id, participants, env_file=dispatcher_env_file,
+        )}
     for role, identity in identities.items():
         if (participants.get(role) != identity.agent_id or not identity.api_key
             or not identity.api_key.isascii() or any(not c.isprintable() or c.isspace() for c in identity.api_key)):

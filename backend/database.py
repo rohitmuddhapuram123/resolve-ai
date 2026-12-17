@@ -83,6 +83,29 @@ class DatabaseConfig:
         return cls(value("SUPABASE_URL"), value("SUPABASE_PROJECT_REF"), value("SUPABASE_SERVICE_ROLE_KEY"))
 
 
+@dataclass(frozen=True, slots=True)
+class LocalPostgrestConfig:
+    """Explicit worker-only connection for a disposable PostgREST instance."""
+
+    url: str
+    token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        address = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/?", self.url)
+        if address is None or int(address[1]) > 65535 or len(self.token) > 4096 or not _LEGACY_KEY.fullmatch(self.token):
+            raise DatabaseUnavailable
+        encoded = self.token.split(".")[1]
+        try:
+            claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        except (ValueError, binascii.Error):
+            raise DatabaseUnavailable from None
+        # PostgREST verifies the JWT signature and expiration. Reject production
+        # Supabase JWTs before sending any Authorization header over loopback.
+        if (not isinstance(claims, dict) or claims.get("role") != "service_role"
+            or claims.get("aud") != "resolveai-disposable" or "ref" in claims):
+            raise DatabaseUnavailable
+
+
 class CaseStatus(StrEnum):
     DETECTED = "detected"
     INVESTIGATING = "investigating"
@@ -110,6 +133,12 @@ class _EvidenceRPC(StrEnum):
 
 
 class BusinessRPC(StrEnum):
+    OUTBOX_CLAIM = 'payment_outbox_claim'
+    OUTBOX_BEGIN = 'payment_outbox_begin'
+    OUTBOX_FINISH = 'payment_outbox_finish'
+    FOLLOWUP_ADMIT = "payment_followup_admit"
+    PAYMENT_STEP = "payment_worker_step"
+    SIMULATE_SETTLEMENT = "payment_simulate_settlement"
     ATLAS_CLAIM = "claim_atlas_payment_event"
     ATLAS_CASE = "get_atlas_payment_case"
     ATLAS_FINISH = "finish_atlas_payment_event"
@@ -148,12 +177,19 @@ _READS = {
 
 
 class Database:
-    def __init__(self, config: DatabaseConfig, *, transport: httpx.AsyncBaseTransport | None = None):
-        headers = {"apikey": config.key, "Accept-Profile": "public", "Accept": "application/json"}
-        if _LEGACY_KEY.fullmatch(config.key):
-            headers["Authorization"] = f"Bearer {config.key}"
+    def __init__(self, config: DatabaseConfig | LocalPostgrestConfig, *,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        headers = {"Accept-Profile": "public", "Accept": "application/json"}
+        if isinstance(config, LocalPostgrestConfig):
+            headers["Authorization"] = f"Bearer {config.token}"
+            base_url = f"{config.url.rstrip('/')}/"
+        else:
+            headers["apikey"] = config.key
+            if _LEGACY_KEY.fullmatch(config.key):
+                headers["Authorization"] = f"Bearer {config.key}"
+            base_url = f"{config.url.rstrip('/')}/rest/v1/"
         self._client = httpx.AsyncClient(
-            base_url=f"{config.url.rstrip('/')}/rest/v1/",
+            base_url=base_url,
             headers=headers,
             timeout=httpx.Timeout(5, connect=3),
             follow_redirects=False,

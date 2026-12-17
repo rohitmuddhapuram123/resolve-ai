@@ -74,6 +74,15 @@ BEGIN
         RAISE EXCEPTION 'Evidence identity conflict' USING ERRCODE = '23505';
     END IF;
 
+    -- Refund closure takes payment before case. Take the same lock before
+    -- reading acceptance provenance through this legacy evidence entry point.
+    IF fact.kind = 'REFUND_SETTLED' THEN
+        PERFORM FROM public.payments WHERE id = fact.subject_id FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Capture is unconfirmed' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+
     IF fact.kind IN ('REFUND_SETTLED', 'DELIVERY_CONFIRMED') THEN
         -- The action acceptance writer supplies these typed provenance fields.
         SELECT c.customer_id, c.payment_id, c.order_id, c.issue_type, c.status AS case_status,

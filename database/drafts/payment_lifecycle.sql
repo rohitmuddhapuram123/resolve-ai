@@ -114,6 +114,7 @@ DECLARE
     payload jsonb;
     kind text;
     target_case uuid;
+    bound_payment_id uuid;
     workflow uuid;
     action_id_value uuid;
     reference_value uuid;
@@ -181,9 +182,11 @@ BEGIN
         END IF;
     END IF;
 
-    SELECT * INTO STRICT assigned FROM public.cases WHERE id = target_case FOR UPDATE;
+    SELECT c.payment_id INTO STRICT bound_payment_id FROM public.cases c WHERE c.id = target_case;
+    SELECT * INTO STRICT payment FROM public.payments p WHERE p.id = bound_payment_id FOR SHARE;
+    SELECT * INTO STRICT assigned FROM public.cases c
+    WHERE c.id = target_case AND c.payment_id = bound_payment_id FOR UPDATE;
     SELECT * INTO STRICT action FROM public.agent_actions a WHERE a.id = action_id_value FOR SHARE;
-    SELECT * INTO STRICT payment FROM public.payments p WHERE p.id = assigned.payment_id FOR SHARE;
     reference_value := (action.result_data->>'reference')::uuid;
     IF assigned.issue_type IS DISTINCT FROM 'payment_mismatch' OR assigned.order_id IS NOT NULL
         OR assigned.band_room_id IS DISTINCT FROM received.scope->>'room_id'
