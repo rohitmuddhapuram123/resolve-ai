@@ -17,12 +17,22 @@ function publicApiUrl(value: string | undefined, development: boolean) {
 }
 
 export default defineConfig(({ mode, command, isPreview }) => {
-  const { VITE_API_URL } = loadEnv(mode, '.', 'VITE_API_URL')
+  const { VITE_API_URL, VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY } = loadEnv(mode, '.', 'VITE_')
+  const project = VITE_SUPABASE_URL?.trim() || ''
+  const key = VITE_SUPABASE_PUBLISHABLE_KEY?.trim() || ''
+  if (project && !/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(project)) {
+    throw new Error('VITE_SUPABASE_URL must be the public Supabase project origin')
+  }
+  if (key && !/^sb_publishable_[A-Za-z0-9_-]+$/.test(key)) {
+    throw new Error('Only a Supabase publishable key is supported')
+  }
   return {
     plugins: [react(), tailwindcss()],
-    // Expose only the validated public URL, even when other VITE_* variables exist.
+    // Expose only validated public settings, even when other VITE_* variables exist.
     envPrefix: [],
     define: {
+      'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(project),
+      'import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY': JSON.stringify(key),
       'import.meta.env.VITE_API_URL': JSON.stringify(
         publicApiUrl(VITE_API_URL, command === 'serve' && !isPreview),
       ),

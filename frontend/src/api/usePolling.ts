@@ -1,8 +1,12 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { createClient, Unauthorized, Unavailable } from './client'
+import type { Auth } from './auth'
 import type { Session } from './types'
 
 // The authenticated app shell must replace the session object on identity changes.
+export const AuthProvider = createContext<(Auth & {
+  signInWithPassword(credentials: { email: string; password: string }): Promise<{ error: unknown }>
+}) | null>(null)
 export const ApiSession = createContext<Session | null>(null)
 export type Client = ReturnType<typeof createClient>
 type Result<T> = { kind: 'ready'; data: T } |

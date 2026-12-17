@@ -14,7 +14,7 @@ export interface DisplayStatus {
 export interface CustomerOrderView {
   key: string
   item: string
-  placed: DisplayTime
+  placed: DisplayTime | null
   total: string
   orderStatus: DisplayStatus
   shipment: { status: DisplayStatus; timing?: { label: string; time: DisplayTime } } | null
@@ -48,7 +48,7 @@ export interface CustomerCaseView {
 export interface CustomerNotificationView {
   key: string
   message: string
-  published: DisplayTime
+  published: DisplayTime | null
 }
 
 export interface CustomerPortalData {

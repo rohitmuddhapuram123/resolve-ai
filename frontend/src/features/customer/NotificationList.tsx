@@ -12,7 +12,9 @@ export function NotificationList({ notifications }: { notifications: readonly Cu
           {notifications.map((notification) => (
             <li key={notification.key}>
               <p>{notification.message}</p>
-              <time className="customer-muted" dateTime={notification.published.dateTime}>{notification.published.text}</time>
+              <span className="customer-muted">{notification.published
+                ? <time dateTime={notification.published.dateTime}>{notification.published.text}</time>
+                : 'Date unavailable'}</span>
             </li>
           ))}
         </ul>

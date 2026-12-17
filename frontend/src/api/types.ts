@@ -1,15 +1,15 @@
-import type { CustomerOrderView, CustomerNotificationView } from '../features/customer/viewModels'
-import type { AuditEntry } from '../features/admin/viewModels'
+// Authorized display projections. Internal transport metadata stays out of the views.
+export type CaseStatus = 'detected' | 'investigating' | 'action_executed' | 'awaiting_verification'
+  | 'resolved' | 'escalated' | 'failed' | 'awaiting_approval'
 
-// Only the documented fields consumed by the two views.
 export interface CaseRow {
   id: string
   customer_id: string
   order_id: string | null
   issue_type: string
-  priority: string
+  priority: string | null
   assigned_agent: string | null
-  status: string
+  status: CaseStatus
 }
 
 export interface PromiseRow {
@@ -19,31 +19,19 @@ export interface PromiseRow {
   responsible_party: string
   due_at: string
   next_check_at: string
-  status: string
-  reminder_count: number
+  status: string | null
+  reminder_count: number | null
 }
 
 export interface TimelineRow {
   id: string
   agent_name: string
-  decision_summary: string
-  created_at: string
+  decision_summary: string | null
+  created_at: string | null
 }
 
 // Inject from trusted backend session context only. Never derive from browser parameters.
-interface Transport {
-  request: typeof fetch
-}
-export type Session = Transport & (
-  | {
-      role: 'customer'
-      customerId: string
-      orders?: (raw: unknown, customerId: string) => CustomerOrderView[]
-      notifications?: (raw: unknown, customerId: string) => CustomerNotificationView[]
-    }
-  | {
-      role: 'admin'
-      stats?: (raw: unknown) => { active: number; escalated: number; verified: number }
-      activity?: (raw: unknown) => AuditEntry[]
-    }
+export type Session = { request: typeof fetch } & (
+  | { role: 'customer'; customerId: string }
+  | { role: 'admin' }
 )
