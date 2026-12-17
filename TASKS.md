@@ -17,9 +17,9 @@ Update your own items via PR; mark blocked tasks with reason. Hours are elapsed 
 - [ ] API, policy, simulated business tools
 - [ ] Verification and tests
 ## Sarvani
-- [ ] Schema and synthetic seed data
-- [ ] Frontend pages and API client
-- [ ] Persistent scheduler and notification outbox
+- [x] Schema and synthetic seed data
+- [ ] Frontend pages and API client — local tests passed. Waiting on authenticated session and response schemas.
+- [ ] Persistent scheduler and notification outbox — local tests passed. Migration 002 is pending joint review and is not approved for deployment. Sentinel and dispatcher integration remain pending.
 - [ ] UI integration and deployment
 ## Both
 - [ ] Agree API contract before coding
