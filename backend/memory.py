@@ -362,8 +362,17 @@ class MemoryAdapter:
             raise RuntimeError("Memory adapter is closed or unavailable")
         return self._client
 
+    @property
+    def bank_id(self) -> str:
+        return self._bank_id
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
     async def retain(
-        self, experience: CaseExperience, *, wait_for_completion: bool = True
+        self, experience: CaseExperience, *, wait_for_completion: bool = True,
+        operation_id: str | None = None,
     ) -> RetainResult:
         """Submit one verified synthetic experience and optionally wait for status."""
         if not self._enabled:
@@ -371,7 +380,10 @@ class MemoryAdapter:
         client = self._ready_client()
         if type(experience) is not CaseExperience:
             raise ValueError("Expected a validated synthetic case experience")
-        operation_id = str(uuid4())
+        if operation_id is None:
+            operation_id = str(uuid4())
+        elif not isinstance(operation_id, str) or not _UUID4.fullmatch(operation_id):
+            raise ValueError("Invalid Hindsight operation ID")
         content = json.dumps({
             "synthetic_case_id": experience.synthetic_case_id,
             **_EXPERIENCES[experience.resolution],
