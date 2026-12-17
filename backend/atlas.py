@@ -11,6 +11,7 @@ from typing import Protocol, TypeGuard
 from uuid import UUID
 
 from backend.band_handshake import MAX_CONTENT, Role, uuid_string
+from backend.dispatch_identity import INVESTIGATE_CASE, dispatch_event_key, investigation_dispatch_id, parse_dispatch_id
 from backend.memory import MemoryAdapter, RecallState
 
 
@@ -132,10 +133,19 @@ class NexusMessage:
     priority: Priority
     evidence_summary: str
     next_action: NextAction
+    dispatch_id: UUID
+
+    def __post_init__(self) -> None:
+        parse_dispatch_id(str(self.dispatch_id))
+
+    @property
+    def outbox_key(self) -> str:
+        return dispatch_event_key(INVESTIGATE_CASE, self.dispatch_id)
 
     def encode(self) -> str:
         content = json.dumps({
-            "message_type": "INVESTIGATE_CASE",
+            "message_type": INVESTIGATE_CASE,
+            "dispatch_id": str(self.dispatch_id),
             "case_id": str(self.case_id),
             "correlation_id": str(self.correlation_id),
             "sender": Role.ATLAS,
@@ -177,7 +187,9 @@ class InvestigationStore(Protocol):
     ) -> None:
         """Fence by lease and persist the outcome and optional outbox item atomically.
 
-        Deduplicate the outbox by event key. Incomplete evidence can be rescheduled
+        Bind the handoff dispatch ID to event.event_key and reserve its outbox_key
+        with the encoded envelope. Identical enqueue replays reuse the row.
+        Conflicting content fails closed. Incomplete evidence can be rescheduled
         under the dispatcher's bounded retry policy. Failed leases must expire.
         """
         ...
@@ -293,7 +305,7 @@ class AtlasInvestigator:
                     raise ValueError("Invalid case assignment")
                 message = NexusMessage(
                     case.id, event.correlation_id, event.issue_type, finding.priority,
-                    finding.evidence_summary, finding.next_action,
+                    finding.evidence_summary, finding.next_action, investigation_dispatch_id(event.event_key),
                 )
                 memory_status, refs = await self._recall(event.issue_type, case.memory_enabled)
                 result = InvestigationResult(finding, case.id, memory_status, refs, message)

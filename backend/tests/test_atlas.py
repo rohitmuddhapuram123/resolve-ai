@@ -15,6 +15,7 @@ from backend.atlas import (
     IssueType, MemoryStatus, NextAction, OrderEvidence, Outcome, PaymentEvidence, Priority,
     ShipmentEvidence, evaluate,
 )
+from backend.dispatch_identity import investigation_dispatch_id
 from backend.memory import MemoryAdapter, SMOKE_TEST_BANK
 
 NOW = datetime(2026, 12, 17, 12, tzinfo=UTC)
@@ -90,6 +91,7 @@ def test_actionable_scenarios_prepare_band_handoff(event, snapshot, priority, ac
     assert repo.finished == [(event, result)]
     assert json.loads(result.nexus_message.encode()) == {
         "message_type": "INVESTIGATE_CASE",
+        "dispatch_id": str(investigation_dispatch_id(event.event_key)),
         "case_id": str(CASE),
         "correlation_id": str(CORRELATION),
         "sender": "atlas",
@@ -101,6 +103,22 @@ def test_actionable_scenarios_prepare_band_handoff(event, snapshot, priority, ac
             "proposed_next_action": action,
         },
     }
+
+
+def test_dispatch_identity_is_stable_on_replay_and_distinct_for_another_source_event():
+    async def draft(event):
+        repo = Repo(PAYMENT_SNAPSHOT)
+        result = await service(repo).investigate(event, now=NOW)
+        return result.nexus_message
+
+    first = asyncio.run(draft(PAYMENT_EVENT))
+    replay = asyncio.run(draft(PAYMENT_EVENT))
+    other = asyncio.run(draft(replace(PAYMENT_EVENT, event_key="other-payment-event")))
+    assert first.encode() == replay.encode()
+    assert first.outbox_key == replay.outbox_key == f"band:INVESTIGATE_CASE:{first.dispatch_id}"
+    other_body = json.loads(other.encode())
+    assert other_body.pop("dispatch_id") != str(first.dispatch_id)
+    assert other_body == {key: value for key, value in json.loads(first.encode()).items() if key != "dispatch_id"}
 
 
 @pytest.mark.parametrize(
