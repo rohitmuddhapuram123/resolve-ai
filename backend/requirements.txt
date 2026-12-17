@@ -1,10 +1,12 @@
-fastapi
-uvicorn
-supabase
+fastapi==0.168.1
+uvicorn==0.57.0
 pydantic-settings
-python-dotenv
+python-dotenv==1.2.4
 apscheduler>=3,<4
-httpx
-pytest
+httpx==0.29.0
+pytest==9.2.0
 pytest-asyncio
-# Verify and pin BAND, Hindsight and LLM SDKs after live smoke tests.
+# band-sdk 9.3.1 requires band-sdk-core==7.0.1.
+band-sdk==9.3.1
+hindsight-client==1.3.2
+# Verify and pin LLM SDKs after live smoke tests.

@@ -9,3 +9,13 @@ node_modules/
 dist/
 .DS_Store
 *.log
+
+# Local BAND credentials and generated workspaces
+/agent_config.yaml
+/agent_config.yml
+/backend/agent_config.yaml
+/backend/agent_config.yml
+/band_agent_config.yaml
+/backend/band-agent-config.json
+/.band-workspaces/
+/backend/.band-workspaces/

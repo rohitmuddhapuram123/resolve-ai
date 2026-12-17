@@ -12,6 +12,7 @@ JSON, UUID identifiers, UTC ISO-8601 timestamps, INR amounts as decimal strings.
 | GET | /cases/{id} | case |
 | GET | /cases/{id}/timeline | redacted audit events |
 | GET | /cases/{id}/commitments | commitment array |
+| GET | /commitments | scoped commitment array |
 | GET | /notifications | scoped notification array |
 | GET | /agents/activity | redacted agent logs |
 | GET | /dashboard/stats | counts by status, verified resolution metrics |
@@ -22,3 +23,11 @@ JSON, UUID identifiers, UTC ISO-8601 timestamps, INR amounts as decimal strings.
 | POST | /demo/compare | scenario; evaluation run ID |
 
 Case: id, customer_id, order_id (nullable), payment_id (nullable), issue_type, status, priority, assigned_agent, band_room_id, resolution_summary, created_at, resolved_at. Commitment: id, case_id, promised_action, responsible_party, due_at, next_check_at, status, reminder_count. Timeline: id, agent_name, event_type, decision_summary, created_at, band_message_id. Agree changes through PR before implementation. Use generated FastAPI OpenAPI as runtime contract and keep this document aligned.
+
+## Database read endpoints
+
+The backend uses HTTPX and the [Supabase Data API](https://supabase.com/docs/guides/api). The Supabase SDK dependency was removed because it conflicts with the existing HTTPX pin. The server reads `SUPABASE_URL`, `SUPABASE_PROJECT_REF` and `SUPABASE_SERVICE_ROLE_KEY` from the environment or the ignored root `.env`. The URL must match the independently configured hosted project ref. Keep the key on the server.
+
+Array endpoints implemented in M2B use `limit` (default 20, range 1–100) and `offset` (default 0, range 0–10,000) with deterministic ordering. Customer reads are scoped to the customer UUID mapped by a verified principal. Notification reads also require a verified recipient mapping for customer accounts. Dashboard statistics require an admin. They report counts by case status, their sum, and a count of resolved cases with both resolution evidence and a resolution timestamp. Counts are separate reads and can reflect concurrent changes.
+
+The current server has no trusted identity verifier or account mapping. These data routes return 401 with valid database configuration until a verifier is integrated. Missing or invalid configuration and upstream read failures return 503 in the documented error envelope. The health endpoint stays available. M2B was tested offline with a mock HTTP transport. Hosted credentials and the deployed schema remain unverified by this milestone.
