@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "integration/payment-e2e": false
+    }
+  },
   "rewrites": [
     { "source": "/customer", "destination": "/index.html" },
     { "source": "/admin", "destination": "/index.html" }

@@ -138,3 +138,54 @@ For shutdown, interrupt the dispatcher loop first, then the three listeners.
 Stop the dedicated gateway with docker stop resolveai-payment-rest. Preserve
 the database until the operator has reviewed the results. A restarted
 dispatcher reconciles attempted deliveries through history.
+
+## Recovered autonomous application
+
+Use the recovered schema from prepare_recovered_runtime.py and the local
+PostgREST setup above. Do not layer the recovered and provisional outboxes in
+the same database. The recovered deployment and authority are
+resolveai-demo-v1 and https://api.band.ai. Use those exact settings in the
+ignored candidate environment, with the independently verified business
+room and its four registered agent UUIDs. Existing values for the earlier
+provisional scope will fail the recovered checks. Leave the other
+environment files unchanged. A successful process boot verifies the database
+registration before opening a BAND listener.
+
+The smallest topology is one machine with PostgreSQL and PostgREST, the
+FastAPI process, three independently authenticated agent listeners/processors,
+one dispatcher, one scheduler, and an optional memory process. The browser
+points at FastAPI. Never expose PostgREST or database credentials to it.
+
+Start PostgreSQL and the authorized gateway first, then the API and the
+three listeners. Start the dispatcher and scheduler last. The following
+worker commands are for approved live-provider operation. In offline testing,
+use prepare_recovered_runtime.py --test or --test-reminders. They use
+explicitly labeled fixture receipts and never contact a provider.
+
+    python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+    python -m backend.payment_runtime --env-file <ignored-env> --recovered --role atlas --listen --poll-seconds 2
+    python -m backend.payment_runtime --env-file <ignored-env> --recovered --role nexus --listen --poll-seconds 2
+    python -m backend.payment_runtime --env-file <ignored-env> --recovered --role sentinel --listen --poll-seconds 2
+    python -m backend.payment_dispatch_worker --env-file <ignored-env> --recovered-outbox --poll-seconds 2
+    python -m backend.payment_runtime --env-file <ignored-env> --recovered --role scheduler --poll-seconds 2
+    python -m backend.payment_runtime --env-file <ignored-env> --recovered --role atlas --memory-loop --poll-seconds 2
+
+Use the environment list in docs/FRONTEND_HANDOFF.md. The Atlas trigger uses
+the same recovered flag with --investigation-file and the synthetic customer,
+payment, event key and workflow UUID. For an approved simulated settlement,
+use the scheduler role with --settle ACTION_UUID EVIDENCE_UUID OBSERVED_AT.
+The memory process exits immediately when memory is off. With memory
+enabled it only leases verified closure jobs and reuses an existing
+retention operation after restart.
+
+GET /api/health is process liveness. Check GET /api/me with an authorized
+synthetic session for Auth readiness, then a scoped business read for database
+readiness. The worker registration RPC verifies scope. Startup failures
+exit nonzero and leave queued work durable. Use Ctrl+C (SIGINT from a
+supervisor) to stop the processes. Stop the scheduler, then the dispatcher,
+then the listeners, memory process and API before stopping the gateway.
+On restart, a started delivery returns to reconciliation only.
+
+Never set the publishable key or personal bearer as the worker's database
+credential. Do not activate hosted SQL, create hosted accounts or start
+live sender/memory processes until specifically authorized.

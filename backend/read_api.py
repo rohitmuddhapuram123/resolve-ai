@@ -5,14 +5,16 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC
 from decimal import Decimal
-from typing import Annotated, TypeVar, cast
+from typing import Annotated, Literal, TypeVar, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ValidationError
 
+from backend.auth_session import AuthConfig, InvalidSession, SupabaseSessionVerifier, require_token_shape
 from backend.database import (
     MAX_LIMIT, MAX_OFFSET, CaseStatus, Database, DatabaseConfig, DatabaseUnavailable, Table,
     valid_recipient,
@@ -126,9 +128,38 @@ class Principal:
     notification_recipient: str | None = None
 
 
-async def get_verified_principal() -> Principal:
-    # There is no verified identity provider or customer-account mapping yet.
-    raise ReadError(401, "unauthenticated", "Verified authentication is required.")
+bearer = HTTPBearer(auto_error=False, bearerFormat="JWT")
+
+
+def get_session_verifier() -> SupabaseSessionVerifier:
+    return SupabaseSessionVerifier(AuthConfig.load())
+
+
+async def get_verified_principal(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> Principal:
+    if credentials is None:
+        raise ReadError(401, "unauthenticated", "Verified authentication is required.")
+    try:
+        require_token_shape(credentials.credentials)
+        user = await get_session_verifier().verify(credentials.credentials)
+    except InvalidSession:
+        raise ReadError(401, "unauthenticated", "Verified authentication is required.") from None
+    metadata = user.get("app_metadata")
+    mapping = metadata.get("resolveai") if isinstance(metadata, dict) else None
+    if not isinstance(mapping, dict):
+        raise forbidden()
+    role = mapping.get("role")
+    if role == "admin" and mapping.get("customer_id") is None:
+        return Principal(is_admin=True)
+    if role == "customer":
+        try:
+            customer = UUID(mapping["customer_id"])
+            if customer.int:
+                return Principal(customer_id=customer, notification_recipient=str(customer))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
+    raise forbidden()
 
 
 async def get_database_config() -> DatabaseConfig:
@@ -145,6 +176,22 @@ async def get_database(config: Config) -> AsyncIterator[Database]:
         yield database
     finally:
         await database.aclose()
+
+
+class IdentityResponse(BaseModel):
+    role: Literal["customer", "admin"]
+    customer_id: UUID | None
+
+
+identity_router = APIRouter(
+    responses={status: {"model": ErrorEnvelope} for status in (401, 403, 503)},
+)
+
+
+@identity_router.get("/me")
+async def get_identity(principal: Identity, response: Response) -> IdentityResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return IdentityResponse(role="admin" if principal.is_admin else "customer", customer_id=principal.customer_id)
 
 
 DB = Annotated[Database, Depends(get_database)]

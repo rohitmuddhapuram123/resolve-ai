@@ -1,0 +1,30 @@
+{
+  "base_commit": "d6e81025db66ba25f0f8532701d54608d8edc0b2",
+  "branch": "integration/payment-e2e",
+  "initial_worktree": {
+    "modified": [
+      "database/integration/payment_band_contract.sql"
+    ],
+    "untracked": [
+      "database/integration/RECOVERED_HANDOFF.md",
+      "database/integration/check_recovered_handoff.py"
+    ],
+    "staged": []
+  },
+  "original_manifest_available": false,
+  "recovered_sha256": {
+    "002_band_outbox.sql": "5847c665a7a221ccb0c5f9075ad25fe6553f0a79a2c6864e44be422c7b59acc5",
+    "003_commitment_claiming.sql": "2c3daf6447349a2eceb28b99d25d314e3c3b8853ec8706ab8a2f3be0d77eb0e5",
+    "proposed_receipt_lookup.sql": "e37552414899b1cdb2eb8d65cab907e53b30e51aa75e62feb1761d4f2ae4f47c",
+    "test_band_outbox.py": "b0e59f95ed6aa6d7ff8dd9d56fa44e1fda1eecad126eab00611238644a927a32",
+    "test_combined_persistence.py": "b6e74c86f550ef7c175bf2d4091209e53cce8a1b510ea483067a72c6084dbd78",
+    "test_scheduler.py": "fd54672068b91129dbbdcb4bf4b0aec5ad89f897d8e15343ea3770799a83caf9"
+  },
+  "baseline_sources_sha256": {
+    "database/integration/payment_band_contract.sql": "3481829e1ec0ef23aa923502397d2673d8c312ca6ddc5a4542cc426acd0e0201",
+    "database/integration/RECOVERED_HANDOFF.md": "7887e7f3d9436793a81e504f7b740497ab819c68f0125666e0a0ae2787073298",
+    "database/integration/check_recovered_handoff.py": "f4a2a190ebcae85c4ff7ee93b8949b2dac8bd0e62f77c23d9df8eb9475befc07",
+    "database/drafts/business_evidence.sql": "8780c591fa59ec9ddbcd008aa6641f66a0b2b38756b7eb8e126a223b008a693a",
+    "database/drafts/business_enqueue.sql": "ecc7931ec6aac952dc5ab8536b4715415bd0c15a47fa20f5410faf3dfcf4c6a9"
+  }
+}

@@ -133,10 +133,16 @@ class _EvidenceRPC(StrEnum):
 
 
 class BusinessRPC(StrEnum):
+    RECOVERED_OUTBOX_CLAIM = "claim_band_outbox"
+    RECOVERED_OUTBOX_RECONCILE = "claim_uncertain_band_outbox"
+    RECOVERED_OUTBOX_BEGIN = "begin_band_send"
+    RECOVERED_OUTBOX_FINISH = "finish_band_dispatch"
     OUTBOX_CLAIM = 'payment_outbox_claim'
     OUTBOX_BEGIN = 'payment_outbox_begin'
     OUTBOX_FINISH = 'payment_outbox_finish'
     FOLLOWUP_ADMIT = "payment_followup_admit"
+    PAYMENT_SCOPE = "payment_check_scope"
+    PAYMENT_MEMORY_TAKE = "payment_memory_take"
     PAYMENT_STEP = "payment_worker_step"
     SIMULATE_SETTLEMENT = "payment_simulate_settlement"
     ATLAS_CLAIM = "claim_atlas_payment_event"

@@ -40,7 +40,7 @@ REVOKE ALL ON private.integration_band_routes FROM PUBLIC, anon, authenticated, 
 
 CREATE FUNCTION private.integration_monitor_key(p_action uuid,p_promise text)
 RETURNS text LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
-    SELECT 'monitor:' || p_action || ':' || encode(sha256(convert_to(p_promise,'UTF8')),'hex')
+    SELECT 'band:MONITOR_COMMITMENT:' || p_action || ':' || p_promise
 $$;
 REVOKE ALL ON FUNCTION private.integration_monitor_key(uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 
@@ -95,7 +95,7 @@ BEGIN
         WHEN 'MONITOR_COMMITMENT' THEN
             source := jsonb_build_object('action_id', (payload->>'action_id')::uuid::text,
                                         'promised_action', payload->>'promised_action');
-            -- Provisional encoding. The agreed identity is the UUID and exact promise.
+            -- Recovered outbox key uses the canonical action UUID and exact promise.
             expected_key := private.integration_monitor_key((source->>'action_id')::uuid,source->>'promised_action');
         WHEN 'FOLLOWUP_DUE' THEN
             slot := (payload->>'scheduled_for')::timestamptz;
