@@ -1,0 +1,106 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: resolution record (by request) · posture: restrained · v2.0.0 */
+/* Critique: Keep the route identity legible at narrow widths with a quiet shell and a visible text label for every state. */
+
+:root {
+  --obsidian: #0c1119;
+  --slate: #151e2b;
+  --mint: #5eead4;
+  --ivory: #f4f4ef;
+  --amber: #fbbf24;
+  --paper: #fff;
+  --ink: #253247;
+  --teal: #065f56;
+
+  color-scheme: dark;
+  --surface-canvas: var(--obsidian);
+  --surface-panel: var(--slate);
+  --surface-hover: #202d3d;
+  --surface-pressed: #26374a;
+  --surface-selected: #17352f;
+  --text-primary: var(--ivory);
+  --text-muted: #a8b5c6;
+  --text-disabled: #8494a9;
+  --border-divider: #304057;
+  --border-control: #64748b;
+  --action-primary: var(--mint);
+  --action-ink: var(--obsidian);
+  --focus-ring: var(--mint);
+  --status-info: #a9d6ff;
+  --status-success: var(--mint);
+  --status-warning: var(--amber);
+  --status-error: #fda4af;
+
+  --font-body: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --text-label: 0.875rem;
+  --text-body: 1rem;
+  --text-wordmark: 1.125rem;
+  --text-page-title: 2rem;
+  --weight-medium: 550;
+  --weight-strong: 700;
+  --leading-tight: 1.15;
+  --leading-body: 1.6;
+  --leading-label: 1.4;
+  --tracking-display: -0.035em;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 2.5rem;
+  --space-8: 3.5rem;
+  --radius-control: 0.25rem;
+  --radius-panel: 0.5rem;
+  --radius-badge: 99rem;
+  --border-width: 1px;
+  --focus-width: 2px;
+  --focus-offset: 3px;
+  --hit-target: 2.75rem;
+  --transition-interaction: 140ms ease-out;
+
+  --layout-gutter: var(--space-4);
+  --layout-max: 80rem;
+  --layout-measure: 65ch;
+  --layout-section-space: var(--space-7);
+}
+
+:root:has(.app-shell[data-theme="light"]) {
+  color-scheme: light;
+  --surface-canvas: var(--ivory);
+  --surface-panel: var(--paper);
+  --surface-hover: #edf0f2;
+  --surface-pressed: #dde5e9;
+  --surface-selected: #dfefea;
+  --text-primary: var(--ink);
+  --text-muted: #526075;
+  --text-disabled: #606e80;
+  --border-divider: #d4dbe1;
+  --action-primary: var(--teal);
+  --action-ink: var(--paper);
+  --focus-ring: var(--teal);
+  --status-info: #254c73;
+  --status-success: var(--teal);
+  --status-warning: #7c4a03;
+  --status-error: #9f1239;
+}
+
+@media (min-width: 48rem) {
+  :root {
+    --layout-gutter: var(--space-5);
+    --layout-section-space: var(--space-8);
+  }
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --layout-gutter: var(--space-7);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-interaction: 0ms;
+  }
+}
