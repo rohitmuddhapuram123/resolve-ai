@@ -8,22 +8,34 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
 import httpx
-from band import Agent, AgentConfig, ConflictPolicy, SessionConfig
+from band import (
+    Agent,
+    AgentConfig,
+    AgentTools,
+    ConflictPolicy,
+    ExecutionContext,
+    PlatformEvent,
+    SessionConfig,
+)
 from band.client.rest import (
     AsyncRestClient,
     ChatMessageRequest,
-    ChatMessageRequestMentionsItem,
     MessageSentResponse,
+    RequestOptions,
 )
-from band.core import AgentToolsProtocol, PlatformMessage, SimpleAdapter
-from band.core.exceptions import InputNotAccepted
+from band.core import AgentInput, AgentToolsProtocol, PlatformMessage, SimpleAdapter
+from band.core.exceptions import InputNotAccepted, RoomExecutionStoppedError
+from band.preprocessing import DefaultPreprocessor
+from band_rest.agent_api_messages.types import CreateAgentChatMessageResponse
+from band_rest.errors import ForbiddenError
 from dotenv import dotenv_values
 
 ROOT_ENV = Path(__file__).resolve().parent.parent / ".env"
@@ -192,19 +204,86 @@ def parse_envelope(content: str, expected: MessageType) -> Envelope | None:
     return None
 
 
-async def post_once(
-    rest: AsyncRestClient, room_id: str, content: str, recipient: str,
-) -> MessageSentResponse | None:
-    """Use the BAND SDK REST schema with zero retries for this non-idempotent POST."""
-    response = await rest.agent_api_messages.create_agent_chat_message(
-        chat_id=room_id,
-        message=ChatMessageRequest(
-            content=content,
-            mentions=[ChatMessageRequestMentionsItem(id=recipient, kind="mention")],
-        ),
-        request_options={"max_retries": 0},
-    )
-    return response.data
+class SingleAttemptMessages:
+    """Route only chat-message creation through the worker-owned HTTP client."""
+
+    def __init__(self, runtime: AsyncRestClient, bounded: AsyncRestClient):
+        self.runtime = runtime.agent_api_messages
+        self.bounded = bounded.agent_api_messages
+        self.post_started = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.runtime, name)
+
+    async def create_agent_chat_message(
+        self, chat_id: str, *, message: ChatMessageRequest, request_options: RequestOptions | None = None,
+    ) -> CreateAgentChatMessageResponse:
+        options: RequestOptions = {**(request_options or {}), "max_retries": 0}
+        # This records entry to the generated client, not server acceptance.
+        self.post_started = True
+        return await self.bounded.create_agent_chat_message(
+            chat_id, message=message, request_options=options,
+        )
+
+
+class HandshakeRest:
+    def __init__(self, runtime: AsyncRestClient, bounded: AsyncRestClient):
+        self.runtime = runtime
+        self.agent_api_messages = SingleAttemptMessages(runtime, bounded)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.runtime, name)
+
+
+@runtime_checkable
+class TracksMessagePost(Protocol):
+    @property
+    def message_post_started(self) -> bool: ...
+
+
+class HandshakePreprocessor(DefaultPreprocessor):
+    def __init__(self, room_id: str, rest: AsyncRestClient):
+        super().__init__()
+        self.room_id = room_id
+
+        # Pinned to SDK 9.3.1 and band-client-rest 0.0.57. from_context()
+        # constructs the subclass, then binds the SDK scope. Accepting this
+        # REST facade is a source-verified composition, not a stock retry knob.
+        class ScopedTools(AgentTools):
+            def __init__(
+                self, room_id: str, runtime: AsyncRestClient,
+                participants: list[dict[str, Any]] | None = None, *,
+                hub_room_id: str | None = None, agent_id: str | None = None,
+            ):
+                self.handshake_rest = HandshakeRest(runtime, rest)
+                super().__init__(
+                    room_id, self.handshake_rest, participants,
+                    hub_room_id=hub_room_id, agent_id=agent_id,
+                )
+
+            @property
+            def message_post_started(self) -> bool:
+                return self.handshake_rest.agent_api_messages.post_started
+
+        self.tools_type = ScopedTools
+
+    def bind_tools(self, ctx: ExecutionContext, prepared: AgentInput) -> AgentInput:
+        if ctx.room_id != self.room_id or prepared.room_id != ctx.room_id:
+            raise InputNotAccepted("handshake input does not match its SDK room")
+        # Native send checks stale bound scopes but permits an unbound tool.
+        if ctx.current_scope is None:
+            raise InputNotAccepted("handshake input has no active SDK turn")
+        scoped = self.tools_type.from_context(ctx)
+        scoped.turn = prepared.tools.turn
+        return replace(prepared, tools=scoped)
+
+    async def process_batch(
+        self, ctx: ExecutionContext, events: Sequence[PlatformEvent], agent_id: str,
+    ) -> AgentInput | None:
+        prepared = await super().process_batch(ctx, events, agent_id)
+        if prepared is None or prepared.room_id != self.room_id:
+            return prepared
+        return self.bind_tools(ctx, prepared)
 
 
 @dataclass(slots=True)
@@ -216,14 +295,9 @@ class PendingRun:
 
 
 class HandshakeAdapter(SimpleAdapter):
-    def __init__(
-        self,
-        config: HandshakeConfig,
-        post: Callable[[str, str], Awaitable[MessageSentResponse | None]],
-    ):
+    def __init__(self, config: HandshakeConfig):
         super().__init__()
         self.config = config
-        self.post = post
         self.pending: PendingRun | None = None
         self.runs: set[str] = set()
         # At most two accepted transport IDs per reserved run.
@@ -273,12 +347,9 @@ class HandshakeAdapter(SimpleAdapter):
             self.require_admission()
             async with self.lock:
                 self.require_admission()
-                posted = await self.handle(*incoming)
+                posted = await self.handle(*incoming, tools)
         if not posted:
             await tools.no_reply("handshake_no_room_reply")
-        # The REST POST and direct no_reply call bypass SDK tool dispatch.
-        # Settle the delivery so the SDK does not emit an automatic room reply.
-        tools.turn.settle()
 
     def validate_input(self, msg: PlatformMessage, room_id: str) -> tuple[str, str | Envelope] | None:
         if room_id != self.config.room_id or msg.room_id != room_id:
@@ -308,16 +379,18 @@ class HandshakeAdapter(SimpleAdapter):
             return None
         return message_id, envelope
 
-    async def handle(self, message_id: str, incoming: str | Envelope) -> bool:
+    async def handle(
+        self, message_id: str, incoming: str | Envelope, tools: AgentToolsProtocol,
+    ) -> bool:
         if message_id in self.deliveries:
             self.log("message_ignored", outcome="duplicate_delivery", transport_message_id=message_id)
             return False
         if isinstance(incoming, str):
-            return await self.kickoff(incoming, message_id)
+            return await self.kickoff(incoming, message_id, tools)
         if incoming.message_type is MessageType.ACK:
             self.accept_ack(incoming, message_id)
             return False
-        return await self.acknowledge(incoming, message_id)
+        return await self.acknowledge(incoming, message_id, tools)
 
     def addressed_to_worker(self, msg: PlatformMessage) -> bool:
         mentions = msg.metadata.get("mentions") if isinstance(msg.metadata, dict) else None
@@ -341,32 +414,53 @@ class HandshakeAdapter(SimpleAdapter):
         self.log("message_ignored", outcome=outcome, run_id=run_id, transport_message_id=message_id)
         return False
 
-    async def send(self, body: Envelope, input_message_id: str) -> str | None:
+    async def send(
+        self, body: Envelope, input_message_id: str, tools: AgentToolsProtocol,
+    ) -> str | None:
         self.require_admission()
         evidence = {
             "run_id": body.run_id, "correlation_id": body.correlation_id,
             "transport_message_id": input_message_id,
         }
+        if not isinstance(tools, TracksMessagePost) or tools.message_post_started:
+            self.log("send_refused", level=logging.WARNING, outcome="unexpected_send_tools", **evidence)
+            return None
+
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                receipt = await self.post(body.encode(), self.config.peer_id)
-        except asyncio.CancelledError:
-            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="cancelled", **evidence)
+                # ID-bearing mentions skip the SDK's handle/name-first lookup.
+                mention = {"id": self.config.peer_id}
+                for participant in tools.participants:
+                    if participant.get("id") == self.config.peer_id and participant.get("handle"):
+                        mention["handle"] = participant["handle"]
+                        break
+                receipt = await tools.send_message(body.encode(), mentions=[mention])
+        except asyncio.CancelledError as error:
+            if isinstance(error.__cause__, RoomExecutionStoppedError):
+                self.log("send_refused", level=logging.WARNING, outcome="room_execution_stopped", **evidence)
+            elif tools.message_post_started:
+                self.log("send_outcome_uncertain", level=logging.WARNING, outcome="cancelled", **evidence)
+            else:
+                self.log("send_cancelled", level=logging.WARNING, outcome="before_dispatch", **evidence)
             raise
-        except (TimeoutError, httpx.TimeoutException):
-            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="send_timeout", **evidence)
+        except ForbiddenError:
+            self.log("send_refused", level=logging.WARNING, outcome="forbidden", **evidence)
             return None
-        except Exception:
-            self.log("send_outcome_uncertain", level=logging.WARNING, outcome="post_failed", **evidence)
+        except Exception as error:
+            timed_out = isinstance(error, (TimeoutError, httpx.TimeoutException))
+            self.log(
+                "send_outcome_uncertain" if tools.message_post_started else "send_failed",
+                level=logging.WARNING, outcome="send_timeout" if timed_out else "post_failed", **evidence,
+            )
             return None
-        if (receipt is None or receipt.success is not True
+        if (not isinstance(receipt, MessageSentResponse) or receipt.success is not True
                 or [item.id for item in receipt.recipients] != [self.config.peer_id]
                 or (receipt_id := uuid_string(receipt.id)) is None):
             self.log("invalid_send_receipt", level=logging.WARNING, **evidence)
             return None
         return receipt_id
 
-    async def kickoff(self, run_id: str, message_id: str) -> bool:
+    async def kickoff(self, run_id: str, message_id: str, tools: AgentToolsProtocol) -> bool:
         loop = asyncio.get_running_loop()
         if self.pending and loop.time() >= self.pending.deadline:
             self.end_pending("handshake_timeout")
@@ -377,7 +471,7 @@ class HandshakeAdapter(SimpleAdapter):
             return False
 
         request = Envelope(MessageType.REQUEST, run_id, str(uuid4()))
-        receipt_id = await self.send(request, message_id)
+        receipt_id = await self.send(request, message_id, tools)
         if receipt_id is None:
             return False
         self.log("request_sent", run_id=run_id, correlation_id=request.correlation_id,
@@ -391,13 +485,15 @@ class HandshakeAdapter(SimpleAdapter):
         self.pending = PendingRun(request, receipt_id, deadline, timer)
         return True
 
-    async def acknowledge(self, request: Envelope, message_id: str) -> bool:
+    async def acknowledge(
+        self, request: Envelope, message_id: str, tools: AgentToolsProtocol,
+    ) -> bool:
         if not self.reserve_run(request.run_id, message_id):
             return False
         self.log("request_received", run_id=request.run_id, correlation_id=request.correlation_id,
                  transport_message_id=message_id)
         ack = Envelope(MessageType.ACK, request.run_id, request.correlation_id, message_id)
-        receipt_id = await self.send(ack, message_id)
+        receipt_id = await self.send(ack, message_id, tools)
         if receipt_id is None:
             return False
         self.log("ack_sent", run_id=ack.run_id, correlation_id=ack.correlation_id,
@@ -481,14 +577,10 @@ async def serve(agent: Agent, adapter: HandshakeAdapter) -> int:
 
 async def run_worker(config: HandshakeConfig) -> int:
     async with httpx.AsyncClient(
-        follow_redirects=False, trust_env=False, timeout=SEND_TIMEOUT,
+        verify=True, follow_redirects=False, trust_env=False, timeout=SEND_TIMEOUT,
     ) as http:
         rest = AsyncRestClient(base_url=REST_URL, api_key=config.api_key, httpx_client=http)
-
-        async def post(content: str, recipient: str) -> MessageSentResponse | None:
-            return await post_once(rest, config.room_id, content, recipient)
-
-        adapter = HandshakeAdapter(config, post)
+        adapter = HandshakeAdapter(config)
         # Authenticate the credential against its claimed agent before opening
         # the socket. Do not let a local ID/key mix-up send under another agent.
         async with asyncio.timeout(SEND_TIMEOUT):
@@ -501,6 +593,7 @@ async def run_worker(config: HandshakeConfig) -> int:
             adapter=adapter, agent_id=config.agent_id, api_key=config.api_key,
             ws_url=WS_URL, rest_url=REST_URL,
             config=AgentConfig(conflict_policy=ConflictPolicy.REJECT),
+            preprocessor=HandshakePreprocessor(config.room_id, rest),
             session_config=SessionConfig(
                 _env_file=None,
                 enable_context_cache=False, enable_context_hydration=False,
