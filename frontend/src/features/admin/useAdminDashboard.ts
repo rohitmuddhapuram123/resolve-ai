@@ -5,28 +5,28 @@ import { usePolling, type Client } from '../../api/usePolling'
 import type { CaseRecord, DashboardState } from './viewModels'
 
 async function dashboard(api: Client, selected: string | null) {
-  const [rows, stats, activity] = await Promise.all([api.cases(), optional(api.stats()), optional(api.activity())])
+  const [rows, stats, grouped] = await Promise.all([api.cases(), optional(api.stats()), optional(api.commitments())])
   const cases = await Promise.all(rows.map(async (row): Promise<CaseRecord> => {
     const active = row.id === selected
-    const [detail, commitments, events] = active
-      ? await Promise.all([optional(api.detail(row.id)), optional(api.commitments(row.id)), optional(api.timeline(row.id))])
-      : [row, [], []] as const
+    const [detail, events] = active
+      ? await Promise.all([optional(api.detail(row.id)), optional(api.timeline(row.id))])
+      : [row, []] as const
     const item = detail ?? row
     return {
-      detailUnavailable: !detail, commitmentsUnavailable: !commitments, timelineUnavailable: !events,
-      id: item.id, issue: item.issue_type.replaceAll('_', ' '), priority: item.priority,
+      detailUnavailable: !detail, commitmentsUnavailable: !grouped, timelineUnavailable: !events,
+      id: item.id, issue: item.issue_type.replaceAll('_', ' '), priority: item.priority ?? 'Unknown',
       order: item.order_id, status: item.status, owner: item.assigned_agent ?? 'Unassigned',
       evidence: { kind: 'unavailable' },
-      commitments: (commitments ?? []).map(c => ({
+      commitments: (grouped?.get(row.id) ?? []).map(c => ({
         id: c.id, action: c.promised_action, responsible: c.responsible_party,
-        due: c.due_at, nextCheck: c.next_check_at, status: c.status, reminders: c.reminder_count,
+        due: c.due_at, nextCheck: c.next_check_at, status: c.status ?? 'Status unavailable', reminders: c.reminder_count,
       })),
       timeline: (events ?? []).map(e => ({
-        id: e.id, agent: e.agent_name, at: e.created_at, summary: e.decision_summary,
+        id: e.id, agent: e.agent_name, at: e.created_at, summary: e.decision_summary ?? 'Summary unavailable',
       })),
     }
   }))
-  return { cases, stats: stats ?? null, activity: activity ?? [], activityUnavailable: !activity }
+  return { cases, stats: stats ?? null, activity: [], activityUnavailable: true }
 }
 
 export function useAdminDashboard(): DashboardState {

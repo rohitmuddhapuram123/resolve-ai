@@ -3,7 +3,7 @@ export interface AuditEntry {
   id: string
   agent: string
   summary: string
-  at: string
+  at: string | null
 }
 
 export interface Commitment {
@@ -12,7 +12,7 @@ export interface Commitment {
   responsible: string
   due: string
   nextCheck: string | null
-  reminders: number
+  reminders: number | null
   status: string
 }
 
@@ -35,7 +35,7 @@ interface Snapshot {
   activityUnavailable?: boolean
   cases: CaseRecord[]
   activity: AuditEntry[]
-  stats: { active: number; escalated: number; verified: number } | null
+  stats: { total: number; escalated: number | null; verified: number } | null
 }
 
 export type DashboardState =

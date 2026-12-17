@@ -22,7 +22,7 @@ export function OrderHistory({ orders }: { orders: readonly CustomerOrderView[] 
                 <summary>
                   <span>
                     <strong>{order.item}</strong>
-                    <time dateTime={order.placed.dateTime}>{order.placed.text}</time>
+                    {order.placed ? <time dateTime={order.placed.dateTime}>{order.placed.text}</time> : 'Date unavailable'}
                   </span>
                   <span className="customer-record-status">
                     <StatusBadge label={order.orderStatus.label} tone={order.orderStatus.tone} />

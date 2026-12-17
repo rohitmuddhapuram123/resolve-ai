@@ -56,7 +56,7 @@ export function CaseDetail({ item, onReturn }: { item: CaseRecord; onReturn: () 
               <div><dt>Responsible</dt><dd>{row.responsible}</dd></div>
               <div><dt>Due</dt><dd><Timestamp value={row.due} /></dd></div>
               <div><dt>Next check</dt><dd><Timestamp value={row.nextCheck} /></dd></div>
-              <div><dt>Reminders</dt><dd>{row.reminders}</dd></div>
+              <div><dt>Reminders</dt><dd>{row.reminders ?? 'Unavailable'}</dd></div>
             </dl>
           </li>
         ))}

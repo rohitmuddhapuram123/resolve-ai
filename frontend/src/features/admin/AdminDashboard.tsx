@@ -66,7 +66,7 @@ export function AdminDashboardView({ state }: { state: DashboardState }) {
       )}
       {(data || state.kind === 'integration-pending') && (
         <dl className="desk-stats" aria-label="Dashboard statistics">
-          <div><dt>Active cases</dt><dd>{stats?.active ?? 'Unavailable'}</dd></div>
+          <div><dt>Total cases</dt><dd>{stats?.total ?? 'Unavailable'}</dd></div>
           <div><dt>Escalated</dt><dd>{stats?.escalated ?? 'Unavailable'}</dd></div>
           <div><dt>Verified resolutions</dt><dd>{stats?.verified ?? 'Unavailable'}</dd></div>
         </dl>
