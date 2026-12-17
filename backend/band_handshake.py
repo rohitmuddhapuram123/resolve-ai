@@ -535,8 +535,20 @@ class HandshakeAdapter(SimpleAdapter):
         self._startup_readiness = None
         self.end_pending("handshake_aborted")
 
+    @property
+    def room_id(self) -> str:
+        return self.config.room_id
 
-async def serve(agent: Agent, adapter: HandshakeAdapter) -> int:
+
+class WorkerAdmission(Protocol):
+    @property
+    def room_id(self) -> str: ...
+    def log(self, event: str, **fields: str | int) -> None: ...
+    def open_admission(self) -> bool: ...
+    def close(self) -> None: ...
+
+
+async def serve(agent: Agent, adapter: WorkerAdmission) -> int:
     """Ctrl+C cancels this coroutine through asyncio.run on Windows."""
     adapter.log("worker_starting", pid=os.getpid())
     connected = False
@@ -547,7 +559,7 @@ async def serve(agent: Agent, adapter: HandshakeAdapter) -> int:
             if not agent.is_running or not link.is_connected:
                 adapter.log("startup_failed", outcome="transport_not_connected")
                 return 1
-            if not link.is_room_subscribed(adapter.config.room_id):
+            if not link.is_room_subscribed(adapter.room_id):
                 adapter.log("startup_failed", outcome="integration_room_not_subscribed")
                 return 1
             if not adapter.open_admission():

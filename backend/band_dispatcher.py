@@ -108,7 +108,7 @@ def _instant(value: str) -> datetime:
     return at
 
 
-def _envelope(content: str) -> dict:
+def validate_business_envelope(content: str) -> dict:
     if len(content.encode("utf-8")) > MAX_CONTENT:
         raise ValueError("Invalid BAND envelope")
     body = json.loads(content, object_pairs_hook=unique_object)
@@ -183,7 +183,7 @@ class BusinessDispatcher:
             claim.room_id, claim.event_id, claim.fence,
         )):
             raise ValueError("Invalid BAND room")
-        body = _envelope(claim.content)
+        body = validate_business_envelope(claim.content)
         kind = body["message_type"]
         if kind in DISPATCH_ID_ROUTES:
             if claim.event_key != dispatch_event_key(kind, parse_dispatch_id(body["dispatch_id"])):
@@ -290,7 +290,7 @@ class BusinessDispatcher:
                 if uuid_string(mentions[0].get("id")) != str(recipient) or mentions[0].get("kind") not in (None, "mention"):
                     continue
                 try:
-                    if _envelope(LEADING_MENTION.sub("", msg.content, count=1)) == body:
+                    if validate_business_envelope(LEADING_MENTION.sub("", msg.content, count=1)) == body:
                         matches.add(uuid_string(msg.id))
                 except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
                     continue

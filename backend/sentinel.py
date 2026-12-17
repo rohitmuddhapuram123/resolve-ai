@@ -64,6 +64,10 @@ class FollowupRequest:
     commitment_id: UUID
     scheduled_for: datetime
 
+    @property
+    def reservation_id(self) -> UUID:
+        return self.delivery.correlation_id
+
 
 def _uuid(value: object) -> UUID:
     canonical = uuid_string(value)
@@ -156,6 +160,7 @@ class Commitment:
 class FollowupClaim:
     commitment: Commitment
     fence: UUID = field(repr=False)
+    reservation_id: UUID
 
 
 class EvidenceState(StrEnum):
@@ -224,7 +229,7 @@ class MonitoringRepository(Protocol):
         ...
 
     async def claim_followup(self, request: FollowupRequest, now: datetime) -> FollowupClaim | None:
-        """Bind persisted dispatcher dispatch and claim one due schedule slot under a fence."""
+        """Claim the persisted reservation ID under a fence; retain the commitment's workflow ID."""
         ...
 
     async def load_completion(self, commitment: Commitment) -> CompletionEvidence | None:
@@ -319,12 +324,15 @@ def _decide(commitment: Commitment, evidence: CompletionEvidence | None, now: da
     )
 
 
-def _matches(request: FollowupRequest, commitment: Commitment, now: datetime) -> bool:
+def _matches(request: FollowupRequest, claim: FollowupClaim, now: datetime) -> bool:
     delivery = request.delivery
-    ids = (commitment.action_id, commitment.reference, commitment.customer_id, commitment.subject_id)
+    commitment = claim.commitment
+    ids = (commitment.action_id, commitment.reference, commitment.customer_id, commitment.subject_id,
+           commitment.correlation_id, claim.fence)
     return (
-        (commitment.id, commitment.case_id, commitment.correlation_id, commitment.room_id)
-        == (request.commitment_id, delivery.case_id, delivery.correlation_id, delivery.room_id)
+        claim.reservation_id == request.reservation_id
+        and (commitment.id, commitment.case_id, commitment.room_id)
+        == (request.commitment_id, delivery.case_id, delivery.room_id)
         and all(isinstance(value, UUID) and value.int for value in ids)
         and (
             (commitment.kind is Action.REFUND and commitment.order_id is None)
@@ -356,7 +364,7 @@ class Sentinel:
                 return MonitorResult(MonitorState.IGNORED)
 
             claim = await self._repository.claim_followup(request, now)
-            if claim is None or not _matches(request, claim.commitment, now):
+            if claim is None or not _matches(request, claim, now):
                 return MonitorResult(MonitorState.IGNORED)
             try:
                 evidence = await self._repository.load_completion(claim.commitment)

@@ -25,6 +25,7 @@ DUE = NOW - timedelta(seconds=5)
 ACCEPTED = NOW - timedelta(minutes=1)
 SCOPE = SentinelScope(uuid4(), uuid4(), uuid4(), uuid4())
 CASE, CORRELATION, COMMITMENT, ACTION, REFERENCE, CUSTOMER, SUBJECT, ORDER, PROOF = [uuid4() for _ in range(9)]
+RESERVATION = uuid4()
 REFUND = Commitment(
     COMMITMENT, SCOPE.room_id, CASE, CORRELATION, ACTION, REFERENCE, Action.REFUND,
     CUSTOMER, SUBJECT, None, ACCEPTED, DUE, NOW, 0,
@@ -61,7 +62,7 @@ def monitor(**changes):
 def followup(commitment=REFUND, *, payload_changes=None, body_changes=None, **changes):
     body = {
         "message_type": "FOLLOWUP_DUE", "case_id": str(commitment.case_id),
-        "correlation_id": str(commitment.correlation_id), "sender": "dispatcher", "recipient": "sentinel",
+        "correlation_id": str(RESERVATION), "sender": "dispatcher", "recipient": "sentinel",
         "payload": {"commitment_id": str(commitment.id), "scheduled_for": commitment.next_check_at.isoformat()},
     }
     body["payload"].update(payload_changes or {})
@@ -94,7 +95,7 @@ class Repo:
         if slot in self.slots:
             return None
         self.slots.add(slot)
-        return FollowupClaim(c, uuid4())
+        return FollowupClaim(c, uuid4(), RESERVATION)
 
     async def load_completion(self, commitment):
         self.reads += 1
@@ -135,6 +136,7 @@ def test_authoritative_outcome_prepares_verified_for_atlas(commitment, resolutio
     repo = Repo(commitment, completed(commitment))
     result = run(repo, followup(commitment))
     assert result.state is MonitorState.VERIFIED and result.evidence is EvidenceState.COMPLETED
+    assert repo.claims[0].reservation_id == RESERVATION != CORRELATION
     assert result.verification.resolution is resolution
     assert repo.finished == [result]
     assert json.loads(result.band_message) == {
@@ -156,6 +158,7 @@ def test_three_persisted_reminders_then_escalation_without_another_reminder():
     assert results[-1].idempotency_key == f"sentinel:escalate:{COMMITMENT}"
     assert repo.commitment.reminder_count == 3 and all(r.verification is None for r in results)
     wire = json.loads(results[-1].band_message)
+    assert wire["correlation_id"] == str(CORRELATION)
     assert (wire["message_type"], wire["recipient"], wire["payload"]["reason"]) == (
         "ESCALATED", "atlas", "reminder_limit_reached",
     )

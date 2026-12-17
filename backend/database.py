@@ -29,6 +29,16 @@ class DatabaseUnavailable(Exception):
     """Configuration or the upstream read is unavailable."""
 
 
+class BusinessEvidenceConflict(Exception):
+    """The evidence UUID or logical key already has a different record."""
+
+
+class BusinessTransactionRejected(DatabaseUnavailable):
+    def __init__(self, code: str):
+        super().__init__("Business transaction was rejected")
+        self.code = code
+
+
 def valid_recipient(value: str | None) -> bool:
     return value is not None and _RECIPIENT.fullmatch(value) is not None
 
@@ -93,6 +103,23 @@ class Table(StrEnum):
     CUSTOMERS = "customers"
 
 
+class _EvidenceRPC(StrEnum):
+    RECORD = "record_business_evidence"
+    SUBJECT = "read_business_subject"
+    COMPLETION = "read_business_completion"
+
+
+class BusinessRPC(StrEnum):
+    ATLAS_CLAIM = "claim_atlas_payment_event"
+    ATLAS_CASE = "get_atlas_payment_case"
+    ATLAS_FINISH = "finish_atlas_payment_event"
+    NEXUS_ADMIT = "admit_nexus_payment_delivery"
+    LIFECYCLE_ADMIT = "admit_payment_lifecycle_delivery"
+    CLOSED_OUTCOME = "read_closed_payment_outcome"
+    RETENTION_CLAIM = "claim_payment_outcome_retention"
+    RETENTION_FINISH = "finish_payment_outcome_retention"
+
+
 # Column selections, filter names and ordering are defined by the application.
 _READS = {
     Table.CASES: (
@@ -136,6 +163,80 @@ class Database:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def _rpc(self, operation: _EvidenceRPC | BusinessRPC, arguments: dict) -> object:
+        try:
+            async with asyncio.timeout(8):
+                response = await self._client.post(f"rpc/{operation.value}", json=arguments)
+        except (httpx.HTTPError, TimeoutError):
+            raise DatabaseUnavailable from None
+        if response.status_code == 409 and operation is _EvidenceRPC.RECORD:
+            raise BusinessEvidenceConflict
+        if response.status_code != 200:
+            if isinstance(operation, BusinessRPC):
+                try:
+                    body = response.json()
+                except ValueError:
+                    raise DatabaseUnavailable from None
+                if isinstance(body, dict) and body.get("code") in ("P7501", "P7502", "23514"):
+                    raise BusinessTransactionRejected(body["code"])
+            raise DatabaseUnavailable
+        try:
+            return response.json(parse_float=Decimal)
+        except ValueError:
+            raise DatabaseUnavailable from None
+
+    async def record_business_evidence(self, record: dict) -> str:
+        result = await self._rpc(_EvidenceRPC.RECORD, {"p_evidence": record})
+        if not isinstance(result, str):
+            raise DatabaseUnavailable
+        return result
+
+    async def read_business_subject(
+        self, customer_id: UUID, *, payment_id: UUID | None = None, shipment_id: UUID | None = None,
+    ) -> dict | None:
+        if ((payment_id is None) == (shipment_id is None)
+            or not all(isinstance(value, UUID) and value.int for value in (customer_id, payment_id or shipment_id))):
+            raise ValueError("Expected one business subject and its customer")
+        result = await self._rpc(_EvidenceRPC.SUBJECT, {
+            "p_customer_id": str(customer_id),
+            "p_payment_id": str(payment_id) if payment_id is not None else None,
+            "p_shipment_id": str(shipment_id) if shipment_id is not None else None,
+        })
+        if result is not None and not isinstance(result, dict):
+            raise DatabaseUnavailable
+        return result
+
+    async def read_business_completion(self, action_id: UUID) -> dict | None:
+        if not isinstance(action_id, UUID) or not action_id.int:
+            raise ValueError("Expected a business action UUID")
+        result = await self._rpc(_EvidenceRPC.COMPLETION, {"p_action_id": str(action_id)})
+        if result is not None and not isinstance(result, dict):
+            raise DatabaseUnavailable
+        return result
+
+    async def business_rpc(self, operation: BusinessRPC, arguments: dict) -> object:
+        if not isinstance(operation, BusinessRPC):
+            raise ValueError("Invalid business RPC")
+        return await self._rpc(operation, arguments)
+
+    async def require_business_rpcs(self, operations: tuple[BusinessRPC, ...]) -> None:
+        """Check RPC discovery without calling a state-changing endpoint."""
+        try:
+            async with asyncio.timeout(8):
+                response = await self._client.get("", headers={"Accept": "application/openapi+json"})
+            if response.status_code != 200:
+                raise DatabaseUnavailable
+            schema = response.json()
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            raise DatabaseUnavailable from None
+        paths = schema.get("paths") if isinstance(schema, dict) else None
+        if not isinstance(paths, dict):
+            raise DatabaseUnavailable
+        for operation in operations:
+            path = paths.get(f"/rpc/{operation.value}")
+            if not isinstance(path, dict) or not isinstance(path.get("post"), dict):
+                raise DatabaseUnavailable
 
     async def _request(self, method: str, table: Table, params: dict[str, str],
                        *, count: bool = False) -> httpx.Response:
