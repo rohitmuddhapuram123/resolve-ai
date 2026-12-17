@@ -40,7 +40,51 @@ The checkpoint passed **87 offline tests**, including **19 focused SDK contract 
 
 The worker recognizes a stopped-room refusal through the SDK's typed STOP cancellation cause. A generic forbidden response stays distinct. Cancellation propagates. An ambiguous outcome after dispatch keeps the run reserved and unverified, with no automatic resend. The standalone CLI suppresses SDK diagnostic output and emits sanitized application logs. SDK diagnostics in other hosts can include upstream receipt details, so those hosts need their own logging controls. [BAND agent lifecycle](https://docs.band.ai/advanced/agent-lifecycle)
 
-The original operator-supplied transcript above is evidence for the earlier implementation. The startup and turn-authority changes have offline evidence only. A controlled live regression remains pending.
+At the M1B.6C.2 checkpoint, the startup and turn-authority changes had offline evidence only. The December 16 transcript covered the earlier implementation. The December 17 regression below covers the hardened normal handshake.
+
+## M1B.6E hardened live regression
+
+On December 17, 2026, Rohit completed the normal Atlas–Nexus handshake in **ResolveAI — Integration Lab** (`f03e80fa-7946-417c-895e-6780bcc8a1b9`) using the hardened worker at `52f689bef971d4e84639efc8134a2256c5df8fdf`. The live evidence comes from Rohit's account of the terminal and BAND transcript screenshots.
+
+### M1B.6D.1 preflight
+
+The preflight verified Python 3.11.0, `band-sdk` 9.3.1, `band-sdk-core` 7.0.1, and `band-client-rest` 0.0.57. All 87 offline tests passed in 5.03 seconds. The Windows process audit found zero local handshake workers before the live run.
+
+All eight authenticated, read-only BAND GET requests returned HTTP 200. Atlas and Nexus authenticated independently, and each agent's room list contained only the designated integration room. The configured operator was the room owner and owned both agents. The GET responses established identity and membership. The operator checked the initial STOP/PLAY state in the room UI. [BAND Agent API](https://docs.band.ai/api/agent-api)
+
+### Normal handshake
+
+Atlas and Nexus were both stopped in the room initially. The transcript showed the following events on December 17, 2026, in IST (UTC+05:30).
+
+| Time (IST) | Observed event |
+| --- | --- |
+| 10:18:03 | Atlas resumed |
+| 10:18:05 | Nexus resumed |
+| 10:20:36 | The human operator sent the kickoff to Atlas |
+| 10:20:37 | Atlas sent `HANDSHAKE_REQUEST` to Nexus |
+| 10:20:38 | Nexus sent `HANDSHAKE_ACK` to Atlas |
+
+Exactly three new handshake text messages were visible. The displayed timestamps put the kickoff and ACK approximately two seconds apart. This interval is a transcript estimate, with no instrumented latency measurement. No errors or duplicate handshake messages were visible in the supplied evidence.
+
+| Evidence | Value |
+| --- | --- |
+| Run UUID | `a8b8e1be-92a1-44a5-91e8-85b01f24613f` |
+| Correlation UUID | `2832d233-ba03-41c5-a71b-c443c6caf62e` |
+| Human kickoff transport message ID | `0e48eeb2-e01b-401b-b28f-3f1b9671cb9c` |
+| Request message ID | `2d7547cd-c317-4d3d-a8a3-7ca71bdf7dbb` |
+| ACK message ID | `7d1b2a5b-0768-4b65-b413-e29280d22e75` |
+| Worker process IDs | Atlas `17860`, Nexus `17480` |
+
+Both worker screenshots showed `identity_verified`, `worker_starting`, and `transport_connected`. Nexus logged `request_received` and `ack_sent`. Atlas logged `request_sent`, `ack_received`, and `handshake_verified`. The room, run, and correlation identifiers matched across the terminal and transcript evidence.
+
+- The request ID matched Atlas `request_sent.receipt_id`, Nexus `request_received.transport_message_id`, the BAND ACK `payload.request_message_id`, and Atlas `handshake_verified.request_message_id`.
+- The ACK ID matched Nexus `ack_sent.receipt_id`, Atlas `ack_received.transport_message_id`, and Atlas `handshake_verified.transport_message_id`.
+
+### Cleanup and evidence limits
+
+Rohit's screenshots, reviewed in the project mentoring conversation, showed that a subsequent Windows PowerShell audit completed without visible errors and found zero matching handshake workers. BAND recorded Atlas stopping at 10:23:38 IST and Nexus at 10:23:40 IST on December 17, 2026. Both agents displayed the triangle Play control and an offline indicator, confirming restoration to their original stopped room states. Exactly three handshake text messages for the run remained visible.
+
+The normal hardened handshake, message receipt matching, subsequent process audit, and final room-state restoration passed. Rohit closed the original PowerShell tabs, and the `worker_stopped` logs were not retained. Immediate post-exit process status and the graceful shutdown outcome remain unverified. The observed resumes were preparation for the normal handshake. STOP during an in-flight send, early-message redelivery, and readiness through a transient disconnect remain unverified.
 
 ## Remaining limitations
 
@@ -49,7 +93,7 @@ The original operator-supplied transcript above is evidence for the earlier impl
 - Actual early-message redelivery and continuous readiness through transient disconnects remain unverified.
 - Replay protection is bounded and process-local. Durable replay protection is pending.
 - Both local workers read a shared credential file. Role-specific credential isolation is pending.
-- Live graceful shutdown evidence and final BAND room state remain unverified.
+- Immediate post-exit process status and graceful worker shutdown remain unverified for the December 17 run. The subsequent zero-worker audit and restoration of both agents to their original stopped room states passed.
 - Sentinel and the three-agent workflow are pending. Production readiness and exactly-once delivery remain unestablished.
 
 ## Planned integration
