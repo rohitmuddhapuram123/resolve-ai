@@ -85,7 +85,11 @@ def test_missing_and_provider_rejected_tokens(auth_client):
 
 def test_exact_cors_and_opt_in_local_origin(monkeypatch):
     monkeypatch.delenv("RESOLVEAI_ENABLE_LOCAL_FRONTEND", raising=False)
-    approved = "https://resolve-ai-seven-black.vercel.app"
+    approved = (
+        "https://resolve-ai-seven-black.vercel.app",
+        "https://resolve-9kppz74np-sarvanisreegandham-9907.vercel.app",
+    )
+    local = ("http://localhost:5173", "http://127.0.0.1:5173")
 
     def preflight(client, origin):
         return client.options("/api/me", headers={
@@ -93,9 +97,22 @@ def test_exact_cors_and_opt_in_local_origin(monkeypatch):
             "Access-Control-Request-Headers": "Authorization",
         })
 
-    client = TestClient(create_app())
-    assert preflight(client, approved).headers["Access-Control-Allow-Origin"] == approved
-    assert preflight(client, "https://unapproved.invalid").status_code == 400
-    assert preflight(client, "http://localhost:5173").status_code == 400
+    with TestClient(create_app()) as client:
+        for origin in approved:
+            response = preflight(client, origin)
+            assert response.status_code == 200
+            assert response.headers["Access-Control-Allow-Origin"] == origin
+            assert response.headers["Access-Control-Allow-Methods"] == "GET"
+            assert "authorization" in response.headers["Access-Control-Allow-Headers"].lower()
+            assert "Access-Control-Allow-Credentials" not in response.headers
+        for origin in ("https://unapproved.invalid", "https://unapproved.vercel.app", *local):
+            response = preflight(client, origin)
+            assert response.status_code == 400
+            assert "Access-Control-Allow-Origin" not in response.headers
+
     monkeypatch.setenv("RESOLVEAI_ENABLE_LOCAL_FRONTEND", "true")
-    assert preflight(TestClient(create_app()), "http://localhost:5173").status_code == 200
+    with TestClient(create_app()) as client:
+        for origin in local:
+            response = preflight(client, origin)
+            assert response.status_code == 200
+            assert response.headers["Access-Control-Allow-Origin"] == origin

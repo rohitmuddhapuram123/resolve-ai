@@ -24,7 +24,10 @@ async def health() -> HealthResponse:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="ResolveAI API")
-    origins = ["https://resolve-ai-seven-black.vercel.app"]
+    origins = [
+        "https://resolve-ai-seven-black.vercel.app",
+        "https://resolve-9kppz74np-sarvanisreegandham-9907.vercel.app",
+    ]
     if os.environ.get("RESOLVEAI_ENABLE_LOCAL_FRONTEND") == "true":
         origins.extend(("http://localhost:5173", "http://127.0.0.1:5173"))
     app.add_middleware(
